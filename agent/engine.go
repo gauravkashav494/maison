@@ -123,11 +123,49 @@ func (e *Engine) Run() error {
 			report["shop_software_last_call"] = at.Format(time.RFC3339)
 		}
 	}
-	reportErr := e.API.Call("POST", "agent/report", report, nil)
+	// The last program refused for not being the one the store allows (localserver.go).
+	if data, err := os.ReadFile(filepath.Join(e.agentDir(), refusedCallerFile)); err == nil {
+		var refused struct {
+			Program string `json:"program"`
+			At      string `json:"at"`
+		}
+		if json.Unmarshal(data, &refused) == nil && refused.Program != "" {
+			report["refused_caller"] = refused.Program
+			report["refused_caller_at"] = refused.At
+		}
+	}
+
+	// The answer says which programs the store lets call the agent: kept for the service.
+	var answer struct {
+		AllowedPrograms *[]string `json:"allowed_programs"`
+	}
+	reportErr := e.API.Call("POST", "agent/report", report, &answer)
+	if reportErr == nil && answer.AllowedPrograms != nil {
+		e.keepAllowedPrograms(*answer.AllowedPrograms)
+	}
 	if err != nil {
 		return err
 	}
 	return reportErr
+}
+
+// keepAllowedPrograms writes the store's list for the service to check each call against, whole,
+// so a call never reads half of it. An empty list lets any program on this PC call.
+func (e *Engine) keepAllowedPrograms(names []string) {
+	clean := []string{}
+	for _, name := range names {
+		if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
+			clean = append(clean, name)
+		}
+	}
+	data, _ := json.Marshal(clean)
+	file := filepath.Join(e.agentDir(), allowedProgramsFile)
+	if current, err := os.ReadFile(file); err == nil && string(current) == string(data) {
+		return
+	}
+	if os.WriteFile(file+".tmp", data, 0o600) == nil {
+		_ = os.Rename(file+".tmp", file)
+	}
 }
 
 func (e *Engine) cycle(message *string) error {

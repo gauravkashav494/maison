@@ -119,6 +119,67 @@ func (m *callMarker) mark() {
 	_ = os.WriteFile(filepath.Join(m.dir, lastCallFile), []byte(now.Format(time.RFC3339)), 0o600)
 }
 
+// ---- Which program may call --------------------------------------------------------------------
+
+// allowedProgramsFile lists the programs the store lets call the agent (["msaccess.exe"]), as the
+// worker last got it from the store's panel. Missing or empty: any program on this PC may call.
+// refusedCallerFile notes the last program refused, for the worker to report, so the panel shows
+// which program to allow when the shop software is not the one expected.
+const (
+	allowedProgramsFile = "allowed-programs.json"
+	refusedCallerFile   = "refused-caller.json"
+)
+
+// whoCalls names the program behind a connection (callerProgram); tests replace it.
+var whoCalls = callerProgram
+
+func allowedPrograms(dir string) []string {
+	data, err := os.ReadFile(filepath.Join(dir, allowedProgramsFile))
+	if err != nil {
+		return nil
+	}
+	var names []string
+	if json.Unmarshal(data, &names) != nil {
+		return nil
+	}
+	return names
+}
+
+var refusedNoted struct {
+	sync.Mutex
+	program string
+	at      time.Time
+}
+
+// callerRefusal is why the program behind remote may not call, or "" when it may.
+func callerRefusal(dir, remote string) string {
+	allowed := allowedPrograms(dir)
+	if len(allowed) == 0 {
+		return ""
+	}
+	who := whoCalls(remote)
+	for _, name := range allowed {
+		if who != "" && strings.EqualFold(name, who) {
+			return ""
+		}
+	}
+	if who == "" {
+		who = "a program Windows could not name"
+	}
+
+	// Noted at most once a minute per program, however often it calls.
+	refusedNoted.Lock()
+	if who != refusedNoted.program || time.Since(refusedNoted.at) >= time.Minute {
+		refusedNoted.program, refusedNoted.at = who, time.Now()
+		data, _ := json.Marshal(map[string]string{"program": who, "at": time.Now().Format(time.RFC3339)})
+		_ = os.WriteFile(filepath.Join(dir, refusedCallerFile), data, 0o600)
+	}
+	refusedNoted.Unlock()
+
+	return fmt.Sprintf("Only the shop's billing software may call the agent: the store allows %s, and this call came from %s. The store's panel can allow it under Shop software sync.",
+		strings.Join(allowed, ", "), who)
+}
+
 // localHandler answers the shop software from dir: inbox for what it sends, outbox for what it
 // gets.
 func localHandler(dir string) http.Handler {
@@ -136,6 +197,12 @@ func localHandler(dir string) http.Handler {
 		}
 		path := strings.Trim(strings.TrimPrefix(r.URL.Path, localPrefix), "/")
 		if path != "health" {
+			// Only the program the store allows, when it named one (callerRefusal). /health
+			// stays open: it shows nothing, and setup and the shop software check with it.
+			if refusal := callerRefusal(dir, r.RemoteAddr); refusal != "" {
+				localRefuse(w, http.StatusForbidden, refusal)
+				return
+			}
 			calls.mark()
 		}
 

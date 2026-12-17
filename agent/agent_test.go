@@ -31,6 +31,7 @@ type fakeServer struct {
 	received  map[string][]map[string]any
 	acks      []map[string]any
 	reports   []map[string]any
+	allowed   []string // what the store answers a report with: the programs it lets call (nil: not said)
 }
 
 func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -44,7 +45,11 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"message":"down"}`))
 	case path == "/agent/report":
 		f.reports = append(f.reports, body)
-		w.Write([]byte(`{}`))
+		if f.allowed != nil {
+			json.NewEncoder(w).Encode(map[string]any{"stored": true, "allowed_programs": f.allowed})
+		} else {
+			w.Write([]byte(`{}`))
+		}
 	case path == "/changes/orders" && r.Method == "GET":
 		json.NewEncoder(w).Encode(map[string]any{"data": f.orders, "has_more": false})
 	case path == "/changes/customers" && r.Method == "GET" && f.customers != nil:

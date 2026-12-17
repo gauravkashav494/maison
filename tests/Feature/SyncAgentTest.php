@@ -147,6 +147,31 @@ class SyncAgentTest extends TestCase
         $this->api('POST', 'agent/report', ['ok' => true, 'shop_software_last_call' => 'yesterday-ish<script>'])->assertUnprocessable();
     }
 
+    public function test_the_agent_learns_which_program_may_call_it_and_says_whom_it_refused(): void
+    {
+        // Nothing chosen: any program on the shop PC may call.
+        $this->api('POST', 'agent/report', ['ok' => true])->assertOk()->assertExactJson(['stored' => true, 'allowed_programs' => []]);
+
+        app(SyncAccess::class)->setAllowedPrograms($this->alpha, ['MSACCESS.EXE', 'msaccess.exe', ' Billing (2).exe ']);
+        $this->api('POST', 'agent/report', ['ok' => true, 'refused_caller' => 'powershell.exe', 'refused_caller_at' => now()->toRfc3339String()])
+            ->assertOk()->assertJsonPath('allowed_programs', ['MSACCESS.EXE', 'Billing (2).exe']);
+        $this->assertSame('powershell.exe', SyncAgent::where('client_id', $this->alpha->id)->first()->last_report['refused_caller']);
+
+        $this->api('POST', 'agent/report', ['ok' => true, 'refused_caller' => str_repeat('x', 300)])->assertUnprocessable();
+        $this->api('POST', 'agent/report', ['ok' => true, 'refused_caller_at' => 'soon'])->assertUnprocessable();
+
+        foreach (['notepad', '..\\evil.exe', 'C:\\Windows\\cmd.exe', '.exe'] as $bad) {
+            try {
+                app(SyncAccess::class)->setAllowedPrograms($this->alpha, [$bad]);
+                $this->fail("{$bad} was accepted");
+            } catch (\RuntimeException) {
+            }
+        }
+
+        app(SyncAccess::class)->setAllowedPrograms($this->alpha, []);
+        $this->api('POST', 'agent/report', ['ok' => true])->assertOk()->assertJsonPath('allowed_programs', []);
+    }
+
     public function test_once_a_new_agent_syncs_the_older_setup_codes_stop_working(): void
     {
         [$oldPc] = SyncToken::issue($this->alpha, 'agent');

@@ -58,6 +58,7 @@ class ShopSoftwareSync extends Page
         // (SyncStatus, ManagesSyncAgent::downloadAgentamd64Action()).
         return [
             $this->setupCodeAction()->button()->color('primary'),
+            $this->allowedProgramsAction(),
             $this->revokeSyncAction(),
         ];
     }

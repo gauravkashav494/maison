@@ -5,7 +5,9 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"net"
 	"path/filepath"
+	"strconv"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -96,6 +98,67 @@ func programOnPort(port int) string {
 		row := table[start : start+rowSize]
 		if int(binary.BigEndian.Uint16(row[8:10])) == port {
 			return processName(binary.LittleEndian.Uint32(row[20:24]))
+		}
+	}
+	return ""
+}
+
+// callerProgram names the program on this PC that opened the connection from remote (the
+// request's RemoteAddr, "127.0.0.1:51234" or "[::1]:51234"): "msaccess.exe", or "" when Windows
+// doesn't say. Windows lists every TCP connection with the process that owns each end; the
+// caller's end is the one whose local address and port are remote's.
+func callerProgram(remote string) string {
+	host, portText, err := net.SplitHostPort(remote)
+	if err != nil {
+		return ""
+	}
+	ip := net.ParseIP(host)
+	port, err := strconv.Atoi(portText)
+	if ip == nil || err != nil {
+		return ""
+	}
+
+	const tcpTableOwnerPIDAll = 5
+	family, rowSize := uint32(windows.AF_INET), 24
+	if ip.To4() == nil {
+		family, rowSize = windows.AF_INET6, 56
+	}
+	var size uint32
+	procGetExtendedTcpTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, uintptr(family), tcpTableOwnerPIDAll, 0)
+	if size == 0 {
+		return ""
+	}
+	table := make([]byte, size)
+	if result, _, _ := procGetExtendedTcpTable.Call(uintptr(unsafe.Pointer(&table[0])), uintptr(unsafe.Pointer(&size)),
+		0, uintptr(family), tcpTableOwnerPIDAll, 0); result != 0 || size < 4 {
+		return ""
+	}
+
+	rows := binary.LittleEndian.Uint32(table[0:4])
+	for i := 0; i < int(rows); i++ {
+		start := 4 + i*rowSize
+		if start+rowSize > len(table) {
+			break
+		}
+		row := table[start : start+rowSize]
+		var local net.IP
+		var localPort int
+		var pid uint32
+		if rowSize == 24 {
+			// MIB_TCPROW_OWNER_PID: state, local address, local port, remote address, remote
+			// port, owning process.
+			local = net.IP(row[4:8])
+			localPort = int(binary.BigEndian.Uint16(row[8:10]))
+			pid = binary.LittleEndian.Uint32(row[20:24])
+		} else {
+			// MIB_TCP6ROW_OWNER_PID: local address (16 bytes), scope, local port, remote address
+			// (16), scope, remote port, state, owning process.
+			local = net.IP(row[0:16])
+			localPort = int(binary.BigEndian.Uint16(row[20:22]))
+			pid = binary.LittleEndian.Uint32(row[52:56])
+		}
+		if localPort == port && local.Equal(ip) {
+			return processName(pid)
 		}
 	}
 	return ""

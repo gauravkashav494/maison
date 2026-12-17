@@ -334,6 +334,12 @@ In the admin panel, open **Clients →** the client **→ Shop software sync**:
   reports, the client's older setup codes are revoked by themselves (`SyncAccess::retireOlderSetupCodes()`),
   so a replaced PC or an earlier code stops working. Codes made later, not yet installed, and
   tokens from `sync:token` are kept.
+* **Allowed program** names the `.exe` on the shop PC that may call the agent (e.g.
+  `MSACCESS.EXE`; several separated by commas; empty = any program). The agent (1.4.8+) gets the
+  list in the answer to its next report, keeps it in `allowed-programs.json`, and refuses other
+  callers with `403`; it looks the caller up from Windows' TCP table. `/health` stays open. The
+  last refused program is reported, and the status shows it under **Allowed to call the agent**.
+  Logged (`SyncAccess::setAllowedPrograms()`).
 
 The client's own **Client Admin** can do the same from their panel, under **Settings → Shop
 software sync**, which also walks them through installing the agent step by step. Other staff

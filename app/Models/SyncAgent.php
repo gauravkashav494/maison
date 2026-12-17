@@ -13,6 +13,7 @@ class SyncAgent extends Model
     protected $guarded = [];
 
     protected $casts = [
+        'allowed_programs' => 'array',
         'last_report' => 'array',
         'last_seen_at' => 'datetime',
     ];

@@ -35,6 +35,11 @@ last sync.
   must run its sync on the PC where the agent is installed.
 - **No key:** there is no API key or password to send. The agent signs in to the online store with
   its own code, which the shop entered when it installed the agent.
+- **Only your program:** the store can name the program allowed to call the agent, e.g.
+  `MSACCESS.EXE`. Any other program on the PC then gets `403` with an `error` naming both, and
+  the store sees which program was refused. `GET /health` always answers. Tell the store the
+  name of the `.exe` that makes the calls; if your sync runs from a SQL Server job, PowerShell or
+  a separate tool, that is the program to allow, not the main billing program.
 - **Format:** JSON, UTF-8. Every `POST` must have the header `Content-Type: application/json` and a
   body like `{"items": [ ... ]}`: a list, even for one record.
 - **Size:** at most 1000 items and 10 MB a call. Split a longer list into several calls.
@@ -53,7 +58,7 @@ last sync.
 |---|---|---|
 | `202` `{"result": "accepted", "items": 3}` | Saved on the PC. It reaches the store at the next sync | Nothing |
 | `200` | A `GET`'s list | Read `items` |
-| `403`, `404`, `413`, `415`, `422` `{"error": "..."}` | The call is wrong, and `error` says why | Fix the call; sending it again won't help |
+| `403`, `404`, `413`, `415`, `422` `{"error": "..."}` | The call is wrong, and `error` says why. A `403` naming programs means the store allows a different program to call | Fix the call, or ask the store to allow your program; sending it again won't help |
 | No answer (connection refused) | The agent isn't installed or isn't running | Keep what you were sending and try again on your next sync |
 | `GET /health` answers, but not with `"software": "EcomVision Sync Agent"` | Something other than the agent answers there | Send nothing. Show "EcomVision agent not reachable" and try again on your next sync. The agent reports this to the store too |
 

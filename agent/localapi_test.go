@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -350,6 +351,93 @@ func TestTheStorePanelSeesWhenTheShopSoftwareLastCalled(t *testing.T) {
 	f.post("stock")
 	if _, err := os.Stat(filepath.Join(f.dir, lastCallFile)); !os.IsNotExist(err) {
 		t.Fatal("written again within the minute")
+	}
+}
+
+// The store can let only its billing software call the agent: the list comes with the answer to
+// a report, and the service checks each call's program against it.
+func TestOnlyTheProgramTheStoreAllowsMayCall(t *testing.T) {
+	f := newLocalFixture(t)
+	caller := "MSACCESS.EXE"
+	saved := whoCalls
+	whoCalls = func(string) string { return caller }
+	t.Cleanup(func() { whoCalls = saved })
+
+	// Until the store names a program, any program on the PC may call.
+	f.post("stock")
+	cleanRun(t, f.engine, f.fake)
+	if _, err := os.Stat(filepath.Join(f.dir, allowedProgramsFile)); !os.IsNotExist(err) {
+		t.Fatal("a list was kept before the store sent one")
+	}
+
+	f.fake.allowed = []string{"MSACCESS.EXE"}
+	cleanRun(t, f.engine, f.fake)
+	if got := allowedPrograms(f.dir); len(got) != 1 || got[0] != "msaccess.exe" {
+		t.Fatalf("kept: %v", got)
+	}
+	f.post("stock") // the billing software, in any case
+
+	caller = "python.exe"
+	code, answer := f.call("POST", "stock", map[string]any{"items": []any{}})
+	if code != http.StatusForbidden || !strings.Contains(fmt.Sprint(answer["error"]), "came from python.exe") {
+		t.Fatalf("another program: %d %v", code, answer)
+	}
+	if code, _ := f.call("GET", "orders", nil); code != http.StatusForbidden {
+		t.Fatalf("another program reading orders: %d", code)
+	}
+	// /health shows nothing and stays open, for setup's check.
+	if code, _ := f.call("GET", "health", nil); code != http.StatusOK {
+		t.Fatalf("health: %d", code)
+	}
+	// A program Windows can't name is refused too.
+	caller = ""
+	if code, _ := f.call("GET", "orders", nil); code != http.StatusForbidden {
+		t.Fatalf("an unnamed program: %d", code)
+	}
+
+	// The panel is told which program was refused, so the shop knows what to allow.
+	caller = "python.exe"
+	refusedNoted.Lock()
+	refusedNoted.program = ""
+	refusedNoted.Unlock()
+	f.call("GET", "orders", nil)
+	cleanRun(t, f.engine, f.fake)
+	if got := lastReport(t, f.fake)["refused_caller"]; got != "python.exe" {
+		t.Fatalf("refused caller reported: %v", got)
+	}
+
+	// The store clears the list: any program may call again.
+	f.fake.allowed = []string{}
+	cleanRun(t, f.engine, f.fake)
+	if code, _ := f.call("GET", "orders", nil); code != http.StatusOK {
+		t.Fatalf("after clearing: %d", code)
+	}
+}
+
+// The real lookup: a call over the network stack is traced to the program that made it, here the
+// test program itself, over IPv4 and IPv6.
+func TestWindowsNamesTheProgramThatCalls(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows only")
+	}
+	self, _ := os.Executable()
+	for _, network := range []string{"127.0.0.1:0", "[::1]:0"} {
+		listener, err := net.Listen("tcp", network)
+		if err != nil {
+			t.Logf("%s: %v", network, err)
+			continue
+		}
+		seen := make(chan string, 1)
+		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { seen <- callerProgram(r.RemoteAddr) })}
+		go server.Serve(listener)
+		response, err := http.Get("http://" + listener.Addr().String() + "/")
+		if err == nil {
+			response.Body.Close()
+		}
+		server.Close()
+		if got := <-seen; !strings.EqualFold(got, filepath.Base(self)) {
+			t.Fatalf("%s: caller %q, want %q", network, got, filepath.Base(self))
+		}
 	}
 }
 

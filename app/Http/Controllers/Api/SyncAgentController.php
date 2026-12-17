@@ -67,9 +67,13 @@ class SyncAgentController extends Controller
             'agent_build' => ['nullable', 'string', Rule::in(AgentPackage::ARCHITECTURES)],
             // When the shop software last called the agent: shows whether it really reaches it.
             'shop_software_last_call' => ['nullable', 'date'],
+            // The last program the agent refused for not being the allowed one.
+            'refused_caller' => ['nullable', 'string', 'max:260'],
+            'refused_caller_at' => ['nullable', 'date'],
         ]);
 
-        $this->agent()->update([
+        $agent = $this->agent();
+        $agent->update([
             'agent_version' => $data['agent_version'] ?? null,
             'last_seen_at' => now(),
             'last_report' => $data,
@@ -80,6 +84,7 @@ class SyncAgentController extends Controller
             app(SyncAccess::class)->retireOlderSetupCodes($token);
         }
 
-        return response()->json(['stored' => true]);
+        // The programs the store lets call the agent on the shop PC; an empty list lets any.
+        return response()->json(['stored' => true, 'allowed_programs' => array_values($agent->allowed_programs ?? [])]);
     }
 }

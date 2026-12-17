@@ -13,3 +13,6 @@ func publishLocalURL(string) error { return nil }
 func platformMain(args []string) error {
 	return errors.New("the agent only installs on Windows")
 }
+
+// callerProgram names the program behind a local connection; only Windows can say.
+func callerProgram(string) string { return "" }

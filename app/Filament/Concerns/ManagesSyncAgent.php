@@ -3,8 +3,10 @@
 namespace App\Filament\Concerns;
 
 use App\Models\Client;
+use App\Models\SyncAgent;
 use App\Sync\SyncAccess;
 use Filament\Actions\Action;
+use Filament\Forms\Components\TextInput;
 use Filament\Notifications\Notification;
 use RuntimeException;
 
@@ -36,7 +38,7 @@ trait ManagesSyncAgent
      */
     protected function syncAgentActions(): array
     {
-        return [$this->setupCodeAction(), $this->revokeSyncAction()];
+        return [$this->setupCodeAction(), $this->allowedProgramsAction(), $this->revokeSyncAction()];
     }
 
     /** A new setup code for the shop PC's agent, shown once in showSetupCode. */
@@ -112,6 +114,40 @@ trait ManagesSyncAgent
                 }
 
                 return response()->download($path, basename($path));
+            });
+    }
+
+    /** Which programs on the shop PC may call the agent: the billing software's .exe, or any. */
+    protected function allowedProgramsAction(): Action
+    {
+        return Action::make('allowedPrograms')
+            ->label('Allowed program')
+            ->icon('heroicon-o-shield-check')
+            ->color('gray')
+            ->authorize(fn () => $this->canManageSync())
+            ->modalHeading('Which program may call the agent?')
+            ->modalDescription('Only the program named here may send data to the agent on the shop PC or get web orders from it; any other program there is refused. Give the billing software\'s .exe file, e.g. MSACCESS.EXE for MS Access. Leave it empty to let any program on that PC call. The agent picks this up at its next sync (within 5 minutes), and needs agent 1.4.8 or later.')
+            ->fillForm(fn () => ['programs' => implode(', ', SyncAgent::query()->where('client_id', $this->syncClient()->id)->value('allowed_programs') ?? [])])
+            ->schema([
+                TextInput::make('programs')->label('Program (.exe)')
+                    ->placeholder('MSACCESS.EXE')
+                    ->helperText(fn () => ($refused = (SyncAgent::query()->where('client_id', $this->syncClient()->id)->first()?->last_report ?? [])['refused_caller'] ?? null)
+                        ? 'The agent last refused '.$refused.'. If that is the billing software, add it here.'
+                        : 'Several programs: separate them with commas.')
+                    ->maxLength(500),
+            ])
+            ->modalSubmitActionLabel('Save')
+            ->action(function (array $data) {
+                $programs = preg_split('/\s*,\s*/', trim((string) ($data['programs'] ?? '')), -1, PREG_SPLIT_NO_EMPTY);
+                try {
+                    app(SyncAccess::class)->setAllowedPrograms($this->syncClient(), $programs);
+                } catch (RuntimeException $problem) {
+                    Notification::make()->danger()->title('Not saved')->body($problem->getMessage())->send();
+
+                    return;
+                }
+                Notification::make()->success()->title('Saved')
+                    ->body($programs ? 'Only '.implode(', ', $programs).' may call the agent, from its next sync.' : 'Any program on the shop PC may call the agent.')->send();
             });
     }
 

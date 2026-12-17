@@ -774,6 +774,36 @@ class ActivityLogTest extends TestCase
         $this->assertSame('Revoked', ActivityTable::ACTIONS['revoked']);
     }
 
+    public function test_choosing_the_program_allowed_to_call_the_agent_is_logged_for_that_client(): void
+    {
+        $this->enterAdminPanel();
+
+        Livewire::test(ViewClient::class, ['record' => $this->alpha->getRouteKey()])
+            ->callAction('allowedPrograms', ['programs' => 'MSACCESS.EXE'])
+            ->assertHasNoActionErrors();
+
+        $this->assertSame(['MSACCESS.EXE'], SyncAgent::where('client_id', $this->alpha->id)->value('allowed_programs'));
+        $this->assertNull(SyncAgent::where('client_id', $this->beta->id)->value('allowed_programs'));
+        $line = $this->lastLine();
+        $this->assertSame('updated', $line->action);
+        $this->assertSame('allowed only MSACCESS.EXE to call the shop PC\'s agent of client "Alpha"', $line->description);
+        $this->assertSame($this->alpha->id, $line->client_id);
+        $this->assertSame('any program', $line->changes[0]['old']);
+        $this->assertSame('MSACCESS.EXE', $line->changes[0]['new']);
+
+        // Clearing it lets any program call again; a name that is no .exe is refused, unlogged.
+        $count = PlatformActivity::count();
+        Livewire::test(ViewClient::class, ['record' => $this->alpha->getRouteKey()])
+            ->callAction('allowedPrograms', ['programs' => 'not a program']);
+        $this->assertSame($count, PlatformActivity::count());
+        $this->assertSame(['MSACCESS.EXE'], SyncAgent::where('client_id', $this->alpha->id)->value('allowed_programs'));
+
+        Livewire::test(ViewClient::class, ['record' => $this->alpha->getRouteKey()])
+            ->callAction('allowedPrograms', ['programs' => '']);
+        $this->assertNull(SyncAgent::where('client_id', $this->alpha->id)->value('allowed_programs'));
+        $this->assertSame('allowed any program to call the shop PC\'s agent of client "Alpha"', $this->lastLine()->description);
+    }
+
     public function test_downloading_the_windows_7_installer_is_logged_for_that_client(): void
     {
         $file = tempnam(sys_get_temp_dir(), 'setup');

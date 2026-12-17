@@ -4,6 +4,7 @@ namespace App\Filament\Support;
 
 use App\Models\Client;
 use App\Sync\SyncAccess;
+use Carbon\Carbon;
 use Filament\Infolists\Components\TextEntry;
 use Filament\Infolists\Components\ViewEntry;
 use Filament\Schemas\Components\Section;
@@ -68,6 +69,14 @@ class SyncStatus
                         ? 'An agent from before 1.4.6. Install the latest one on the shop PC, so it answers at '.self::AGENT_URL.' like every shop.'
                         : null)
                     ->placeholder('—'),
+                TextEntry::make('sync_allowed')->label('Allowed to call the agent')->inlineLabel()
+                    ->state(fn (Client $r) => ($programs = $status($r)['agent']?->allowed_programs) ? implode(', ', $programs) : 'Any program on the shop PC')
+                    ->color(fn (Client $r) => $status($r)['agent']?->allowed_programs ? null : 'gray')
+                    ->helperText(fn (Client $r) => ($refused = $report($r)['refused_caller'] ?? null)
+                        ? 'Last refused: '.$refused.(($at = $report($r)['refused_caller_at'] ?? null) ? ' ('.Carbon::parse($at)->diffForHumans().')' : '')
+                            .'. If that is the billing software, allow it with "Allowed program".'
+                        : null)
+                    ->visible(fn (Client $r) => $status($r)['agent'] !== null),
                 TextEntry::make('sync_access')->label('Access codes')->inlineLabel()
                     ->state(fn (Client $r) => match ($count = app(SyncAccess::class)->activeTokens($r)) {
                         0 => 'None active',

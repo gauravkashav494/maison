@@ -74,6 +74,40 @@ class SyncAccess
             ->update(['revoked_at' => now()]);
     }
 
+    /** A program name the agent can match: the .exe file name, as Windows shows it. */
+    public const PROGRAM_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9 ._()+\-]{0,95}\.exe$/i';
+
+    /**
+     * The programs on the shop PC that may call the agent: the billing software's .exe, e.g.
+     * MSACCESS.EXE. The agent gets the list with the answer to its next report and refuses any
+     * other program. Empty lets any program on that PC call. Logged, as staff change it.
+     *
+     * @param  list<string>  $programs
+     */
+    public function setAllowedPrograms(Client $client, array $programs): void
+    {
+        $programs = collect($programs)->map(fn ($p) => trim((string) $p))->filter()->unique(fn ($p) => strtolower($p))->values()->all();
+        foreach ($programs as $program) {
+            if (! preg_match(self::PROGRAM_PATTERN, $program)) {
+                throw new RuntimeException("\"{$program}\" is not a program name: give the .exe file, e.g. MSACCESS.EXE.");
+            }
+        }
+
+        $agent = SyncAgent::forClient($client);
+        $before = array_values($agent->allowed_programs ?? []);
+        if (array_map('strtolower', $before) === array_map('strtolower', $programs)) {
+            return;
+        }
+        $agent->forceFill(['allowed_programs' => $programs ?: null])->save();
+
+        $log = app(ActivityLog::class);
+        $log->record('updated', $programs
+            ? 'allowed only '.implode(', ', $programs).' to call the shop PC\'s agent of '.$log->describer()->reference($client)
+            : 'allowed any program to call the shop PC\'s agent of '.$log->describer()->reference($client), $client,
+            changes: [['field' => 'allowed_programs', 'label' => 'allowed programs',
+                'old' => $before ? implode(', ', $before) : 'any program', 'new' => $programs ? implode(', ', $programs) : 'any program']]);
+    }
+
     /** Revokes every token the client's agents use; returns how many. */
     public function revoke(Client $client): int
     {
