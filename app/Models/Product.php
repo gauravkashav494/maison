@@ -7,6 +7,7 @@ use App\Models\Concerns\BelongsToClient;
 use App\Models\Concerns\BelongsToTemplate;
 use App\Models\Concerns\GeneratesSlug;
 use App\Models\Concerns\HasSeo;
+use App\Models\Concerns\TracksSyncVersion;
 use App\Models\Concerns\UsesClientConnection;
 use App\Support\Activity\ActivityLog;
 use App\Support\ColourNames;
@@ -31,7 +32,46 @@ class Product extends Model
     use SoftDeletes;
     use UsesClientConnection;
 
+    use TracksSyncVersion;
+
+    /** EcomVision-owned fields the local system is told about. */
+    public const SYNC_TRACKED = ['slug', 'description', 'is_active', 'has_variants', 'variant_attributes'];
+
     protected $guarded = [];
+
+    /**
+     * Why the next save changes the stock, for the stock history; EDITED (the product form)
+     * when not set. The sync API sets the local system's reason (StockMovement::SYNCED when it
+     * gives none) before saving a local count.
+     */
+    public ?string $stockChangeReason = null;
+
+    /** The note for that stock history line (a GRN or bill number…), and who made the change when no one is signed in. */
+    public ?string $stockChangeNote = null;
+
+    public ?string $stockChangeBy = null;
+
+    /**
+     * Also resends the product when a variant is added, removed or renamed (its SKU or options),
+     * but not when only variant stock, price, images or availability change: stock moves on
+     * every sale and every stock push, and the local system owns price.
+     */
+    protected function hasSyncRelevantChanges(): bool
+    {
+        if (array_intersect(array_keys($this->getChanges()), self::SYNC_TRACKED)) {
+            return true;
+        }
+        if (! array_key_exists('variants', $this->getChanges())) {
+            return false;
+        }
+
+        $shape = fn ($variants) => array_map(
+            fn ($variant) => [(string) ($variant['sku'] ?? ''), (array) ($variant['options'] ?? [])],
+            array_values((array) $variants),
+        );
+
+        return $shape($this->getOriginal('variants')) != $shape($this->variants);
+    }
 
     protected $casts = [
         'price' => 'float',
@@ -344,7 +384,7 @@ class Product extends Model
                 $product->logStockChanges(
                     $product->getOriginal('has_variants') ? (array) $product->getOriginal('variants') : [],
                     (int) $product->getOriginal('stock'),
-                    StockMovement::EDITED,
+                    $product->stockChangeReason ?? StockMovement::EDITED,
                 );
             }
         });
@@ -759,13 +799,13 @@ class Product extends Model
             foreach ($now + $was as $key => $row) {
                 $before = $was[$key]['stock'] ?? 0;
                 $after = $now[$key]['stock'] ?? 0;
-                StockMovement::log($this, $after - $before, $after, $reason, $row['options']);
+                StockMovement::log($this, $after - $before, $after, $reason, $row['options'], note: $this->stockChangeNote, by: $this->stockChangeBy);
             }
 
             return;
         }
 
-        StockMovement::log($this, (int) $this->stock - $oldStock, (int) $this->stock, $reason);
+        StockMovement::log($this, (int) $this->stock - $oldStock, (int) $this->stock, $reason, note: $this->stockChangeNote, by: $this->stockChangeBy);
     }
 
     /** @return array<string, array{options: array<string, string>, stock: int}> keyed by the options */

@@ -17,6 +17,7 @@ use App\Models\Collection;
 use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\StockMovement;
+use App\Models\SyncToken;
 use App\Models\Tax;
 use App\Rules\WithinClientImageLimit;
 use App\Rules\WithinProductImageCap;
@@ -56,6 +57,18 @@ use Illuminate\Support\Str;
 
 class ProductForm
 {
+    /**
+     * A shop with an active sync token exchanges products with its billing software. Items are
+     * matched by the billing software's own id, but each variant by its SKU, so variants need one.
+     */
+    public static function syncsWithBillingSoftware(): bool
+    {
+        $clientId = app(ClientContext::class)->id();
+
+        return $clientId !== null
+            && SyncToken::active()->where('client_id', $clientId)->exists();
+    }
+
     public static function configure(Schema $schema): Schema
     {
         return $schema
@@ -224,10 +237,11 @@ class ProductForm
                                         // Beside the stock, as on most stores. Optional everywhere and always starts
                                         // blank: staff type their own code. A product without one is still sold from
                                         // the catalogue, just not typed into the pad. Variants without their own use it.
+                                        // Optional with sync too: the billing software matches items by its own id.
                                         TextInput::make('sku')->label('SKU / Barcode')->maxLength(64)
                                             ->helperText(fn (Get $get) => implode(' ', array_filter([
                                                 self::requiresSku($get) ? 'Optional. Buyers can order by this code on the quick-order pad.' : null,
-                                                $get('has_variants') ? 'For variants without their own.' : null,
+                                                $get('has_variants') && ! self::syncsWithBillingSoftware() ? 'For variants without their own.' : null,
                                             ])) ?: null)
                                             ->unique(ignoreRecord: true, modifyRuleUsing: fn ($rule) => $rule->where('client_id', app(ClientContext::class)->id()))
                                             ->columnSpan(['lg' => 2]),
@@ -479,7 +493,11 @@ class ProductForm
                                                         ->validationMessages(['required' => 'Choose a '.$attribute['name'].' (a value may have been removed from the option above).']),
                                                     self::definedAttributes($get, ''),
                                                 ),
-                                                TextInput::make('sku')->label('SKU / Barcode')->maxLength(64)->placeholder(fn (Get $get) => $get('../../sku') ?: null),
+                                                // Required when the shop syncs with its billing software: each variant
+                                                // needs its own SKU there, so the product's is not offered as a stand-in.
+                                                TextInput::make('sku')->label('SKU / Barcode')->maxLength(64)
+                                                    ->required(fn () => self::syncsWithBillingSoftware())
+                                                    ->placeholder(fn (Get $get) => self::syncsWithBillingSoftware() ? null : ($get('../../sku') ?: null)),
                                                 // Only for a variant that is different goods (another material, say).
                                                 // Blank uses the product's HSN code, shown greyed as the placeholder.
                                                 self::hsnCodeField()

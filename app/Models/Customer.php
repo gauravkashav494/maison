@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\TracksSyncVersion;
 use App\Models\Concerns\UsesPlatformConnection;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -25,7 +26,11 @@ class Customer extends Authenticatable
 {
     use Concerns\StoresPasswordHint, HasFactory, Notifiable;
     use SoftDeletes;
+    use TracksSyncVersion;
     use UsesPlatformConnection;
+
+    /** The profile fields the local system is told about. */
+    public const SYNC_TRACKED = ['name', 'email', 'phone', 'is_active'];
 
     protected $fillable = ['client_id', 'name', 'email', 'phone', 'password', 'is_active', 'is_salesperson'];
 

@@ -59,7 +59,7 @@ class StockMovementResource extends Resource
                 TextColumn::make('reason')->label('Why')->badge()
                     ->formatStateUsing(fn (StockMovement $r) => $r->reasonLabel())
                     ->color(fn (StockMovement $r) => match ($r->reason) {
-                        StockMovement::SALE => 'info',
+                        StockMovement::SALE, StockMovement::SHOP_SALE => 'info',
                         StockMovement::DAMAGED => 'danger',
                         StockMovement::RECEIVED, StockMovement::RETURNED, StockMovement::CANCELLED => 'success',
                         default => 'gray',
@@ -72,7 +72,11 @@ class StockMovementResource extends Resource
                     ->url(fn (StockMovement $r) => $r->order_id && ClientAccess::current('orders', 'view')
                         ? OrderResource::getUrl('view', ['record' => $r->order_id]) : null),
                 TextColumn::make('by_name')->label('By')
-                    ->placeholder(fn (StockMovement $r) => $r->reason === StockMovement::SALE ? 'Customer' : 'System'),
+                    ->placeholder(fn (StockMovement $r) => match ($r->reason) {
+                        StockMovement::SALE => 'Customer',
+                        StockMovement::SYNCED, StockMovement::SHOP_SALE => 'Sync agent',
+                        default => 'System',
+                    }),
                 TextColumn::make('note')->placeholder('—')->wrap()->toggleable(),
             ])
             ->filters([
