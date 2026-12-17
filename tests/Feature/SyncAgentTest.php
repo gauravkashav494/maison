@@ -13,7 +13,6 @@ use App\Sync\AgentPackage;
 use App\Sync\SyncAccess;
 use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Testing\TestResponse;
 use Livewire\Livewire;
@@ -43,7 +42,7 @@ class SyncAgentTest extends TestCase
     {
         parent::setUp();
 
-        $plan = Plan::firstOrCreate(['slug' => 'starter'], ['name' => 'Starter', 'price_label' => '₹X', 'image_limit' => 50, 'is_default' => true]);
+        $plan = Plan::firstOrCreate(['slug' => 'starter'], ['name' => 'Starter', 'price_label' => 'â‚¹X', 'image_limit' => 50, 'is_default' => true]);
         $store = Storefront::create(['name' => 'Fashion Store', 'slug' => 'fashion', 'template' => 'fashion', 'is_active' => true]);
         $this->alpha = Client::create(['name' => 'Alpha', 'subdomain' => 'alpha', 'storefront_id' => $store->id, 'plan_id' => $plan->id, 'is_active' => true]);
         $this->beta = Client::create(['name' => 'Beta', 'subdomain' => 'beta', 'storefront_id' => $store->id, 'plan_id' => $plan->id, 'is_active' => true]);
@@ -96,21 +95,84 @@ class SyncAgentTest extends TestCase
         $this->assertNotNull($agent->last_seen_at);
     }
 
-    public function test_the_agent_reads_its_own_clients_billing_software_connection(): void
+    public function test_the_agent_reports_where_the_shop_software_calls_it(): void
     {
-        // Nothing set yet: the standard address, and no key (the agent says to set it in the panel).
-        $this->api('GET', 'agent/config')->assertOk()
-            ->assertExactJson(['local_api_url' => SyncAgent::DEFAULT_LOCAL_API_URL, 'local_api_key' => null]);
+        $this->api('POST', 'agent/report', ['ok' => true, 'local_api_url' => 'http://127.83.66.1:8766/ecom/v1'])->assertOk();
+        $this->assertSame('http://127.83.66.1:8766/ecom/v1', SyncAgent::where('client_id', $this->alpha->id)->first()->last_report['local_api_url']);
+        // Agents 1.4.3 to 1.4.5 report 127.0.0.1 and the port they had.
+        $this->api('POST', 'agent/report', ['ok' => true, 'local_api_url' => 'http://127.0.0.1:8767/ecom/v1'])->assertOk();
 
-        app(SyncAccess::class)->saveConnection($this->alpha, 'http://192.168.1.20:9000/api/', 'alpha-key');
-        app(SyncAccess::class)->saveConnection($this->beta, 'http://localhost:8765/ecom/v1', 'beta-key');
+        // Only an address on the shop PC itself.
+        $this->api('POST', 'agent/report', ['ok' => true, 'local_api_url' => 'http://evil.example/ecom/v1'])->assertUnprocessable();
+    }
 
-        $this->api('GET', 'agent/config')
-            ->assertExactJson(['local_api_url' => 'http://192.168.1.20:9000/api', 'local_api_key' => 'alpha-key']);
-        // Stored encrypted, and a blank key keeps the saved one.
-        $this->assertStringNotContainsString('alpha-key', (string) DB::table('sync_agents')->where('client_id', $this->alpha->id)->value('local_api_key'));
-        app(SyncAccess::class)->saveConnection($this->alpha, 'http://192.168.1.20:9000/api', '');
-        $this->assertSame('alpha-key', app(SyncAccess::class)->connection($this->alpha)['key']);
+    public function test_the_agent_version_reads_as_a_release_number(): void
+    {
+        $agent = fn () => SyncAgent::where('client_id', $this->alpha->id)->first();
+
+        // An agent from before release numbers: its fingerprint, short.
+        $this->api('POST', 'agent/report', ['ok' => true, 'agent_version' => str_repeat('ab', 32)])->assertOk();
+        $this->assertSame('Older build (abababababab)', SyncAccess::agentVersion($agent()));
+
+        $this->api('POST', 'agent/report', ['ok' => true, 'agent_version' => str_repeat('cd', 32), 'agent_release' => '1.4.5', 'agent_build' => 'amd64'])->assertOk();
+        $this->assertSame('1.4.5 · 64-bit Windows 10 / 11', SyncAccess::agentVersion($agent()));
+        $this->api('POST', 'agent/report', ['ok' => true, 'agent_release' => '1.4.5', 'agent_build' => '386-win7'])->assertOk();
+        $this->assertSame('1.4.5 · 32-bit Windows 7 / 8.1', SyncAccess::agentVersion($agent()));
+
+        $this->api('POST', 'agent/report', ['ok' => true, 'agent_release' => '<b>9</b>'])->assertUnprocessable();
+        $this->api('POST', 'agent/report', ['ok' => true, 'agent_release' => '1.4.5', 'agent_build' => 'arm64'])->assertUnprocessable();
+    }
+
+    public function test_the_panel_shows_when_the_billing_software_last_called_the_agent(): void
+    {
+        $agent = fn () => SyncAgent::where('client_id', $this->alpha->id)->first();
+        $this->assertNull(SyncAccess::shopSoftwareCall(null));
+
+        // An older agent does not report it.
+        $this->api('POST', 'agent/report', ['ok' => true, 'agent_release' => '1.4.6'])->assertOk();
+        $this->assertSame('Not reported', SyncAccess::shopSoftwareCall($agent())['text']);
+
+        // Installed, but the billing software has never called.
+        $this->api('POST', 'agent/report', ['ok' => true, 'agent_release' => '1.4.7'])->assertOk();
+        $call = SyncAccess::shopSoftwareCall($agent());
+        $this->assertSame(['Never', 'warning'], [$call['text'], $call['color']]);
+        $this->assertStringContainsString('http://127.83.66.1:8766/ecom/v1', $call['help']);
+
+        $this->api('POST', 'agent/report', ['ok' => true, 'agent_release' => '1.4.7', 'shop_software_last_call' => now()->subMinutes(3)->toRfc3339String()])->assertOk();
+        $this->assertSame(['3 minutes ago', 'success'], array_values(array_slice(SyncAccess::shopSoftwareCall($agent()), 0, 2)));
+
+        $this->api('POST', 'agent/report', ['ok' => true, 'agent_release' => '1.4.7', 'shop_software_last_call' => now()->subDays(2)->toRfc3339String()])->assertOk();
+        $this->assertSame('warning', SyncAccess::shopSoftwareCall($agent())['color']);
+
+        $this->api('POST', 'agent/report', ['ok' => true, 'shop_software_last_call' => 'yesterday-ish<script>'])->assertUnprocessable();
+    }
+
+    public function test_once_a_new_agent_syncs_the_older_setup_codes_stop_working(): void
+    {
+        [$oldPc] = SyncToken::issue($this->alpha, 'agent');
+        [$shared, $sharedCode] = SyncToken::issue($this->alpha, 'agent');
+        [$newPc, $newCode] = SyncToken::issue($this->alpha, 'agent');
+        [$notInstalled] = SyncToken::issue($this->alpha, 'agent');
+        [$beta] = SyncToken::issue($this->beta, 'agent');
+
+        // Checking the code during setup is not enough: only a report from the installed agent.
+        $this->withToken($newCode)->getJson('/api/sync/v1/agent/package?arch=amd64&have=x');
+        $this->assertNull($oldPc->fresh()->revoked_at);
+
+        $this->withToken($newCode)->postJson('/api/sync/v1/agent/report', ['ok' => true])->assertOk();
+
+        $this->assertNotNull($oldPc->fresh()->revoked_at);
+        $this->assertNotNull($shared->fresh()->revoked_at);
+        $this->withToken($sharedCode)->postJson('/api/sync/v1/agent/report', ['ok' => true])->assertUnauthorized();
+        $this->assertNull($newPc->fresh()->revoked_at);
+        $this->assertNull($notInstalled->fresh()->revoked_at, 'a code made later may be about to be installed');
+        $this->assertNull($beta->fresh()->revoked_at, 'other stores are not touched');
+        $this->assertSame(1, SyncToken::active()->where('client_id', $this->alpha->id)->where('id', $this->firstTokenId())->count(), 'a sync:token token is kept');
+    }
+
+    private function firstTokenId(): int
+    {
+        return SyncToken::where('client_id', $this->alpha->id)->where('name', 'test')->value('id');
     }
 
     public function test_the_client_page_shows_where_each_clients_agent_stands(): void

@@ -7,10 +7,9 @@
 ;
 ; It asks ONE thing, as Restrovision's hub does: the setup code from the store's
 ; panel. Everything else comes from the online store when the code is checked:
-; whose store it is, and where the billing software's API is (its address and
-; key, entered in the panel under Shop software sync -> Billing software
-; connection). The check also makes sure the billing software answers there, so
-; Next only moves on when the agent will work. Then the agent installs itself as
+; whose store it is, and that the store answers, so Next only moves on when the
+; agent will work. The billing software needs nothing from setup: it calls the
+; agent on this PC (http://127.83.66.1:8766/ecom/v1, docs/LOCAL-API.md). Then the agent installs itself as
 ; a Windows service that syncs every 5 minutes and updates itself. The check and
 ; the install are the agent's own commands (check-code, install), so the console
 ; setup behaves the same.
@@ -53,6 +52,8 @@
   #define MinWindows "6.1sp1"
 #endif
 #define Dist         "..\..\resources\agent\dist"
+; Where the shop software calls the agent, the same on every PC (agent/localserver.go).
+#define AgentUrl     "http://127.83.66.1:8766/ecom/v1"
 
 [Setup]
 AppId={{6B1E5C2A-3F47-4D8E-9A61-7C0D2B4E8F13}
@@ -103,6 +104,7 @@ var
   CodePage: TInputQueryWizardPage;
   Connected: String;
   InstallError: String;
+  ReachError: String;
 
 // Runs one of the agent's installer commands, hidden, from wherever the agent
 // is. Message gets the line it wrote: what to show, or why it failed.
@@ -153,8 +155,8 @@ begin
     'Connect this PC to your online store',
     'In your store''s panel, open Settings > Shop software sync and choose ' +
     '"Create agent setup code". Copy the code it shows (it starts with EV1.) and paste it here.' + #13#10 + #13#10 +
-    'When you press Next, setup checks the code and reaches your billing software, using the ' +
-    'connection set in your store''s panel. The code works like a password; create a new one if you have lost it.');
+    'When you press Next, setup checks the code with your online store. ' +
+    'The code works like a password; create a new one if you have lost it.');
   CodePage.Add('Setup code:', False);
 end;
 
@@ -197,7 +199,42 @@ begin
     'The agent will be installed as a Windows service that starts with Windows and syncs every 5 minutes.';
 end;
 
-// After the files are in place: the agent sets up its service with the code.
+// Calls the agent the way the shop software will: MSXML2.XMLHTTP, the object
+// MS Access VBA uses, with this PC's own proxy and security settings. The
+// service may take a few seconds to start, so it tries for about 15 seconds.
+// Problem says what went wrong when it never answers as the agent.
+function ShopSoftwareReachesAgent(var Problem: String): Boolean;
+var
+  Http: Variant;
+  Attempt, Status: Integer;
+  Answer: String;
+begin
+  Result := False;
+  Problem := 'no answer';
+  for Attempt := 1 to 15 do
+  begin
+    try
+      Http := CreateOleObject('MSXML2.XMLHTTP.6.0');
+      Http.Open('GET', '{#AgentUrl}/health', False);
+      Http.SetRequestHeader('Cache-Control', 'no-cache');
+      Http.Send('');
+      Status := Http.Status;
+      Answer := Http.ResponseText;
+      if (Status = 200) and (Pos('EcomVision Sync Agent', Answer) > 0) then
+      begin
+        Result := True;
+        Exit;
+      end;
+      Problem := 'something other than the agent answered (HTTP ' + IntToStr(Status) + ')';
+    except
+      Problem := Trim(GetExceptionMessage);
+    end;
+    Sleep(1000);
+  end;
+end;
+
+// After the files are in place: the agent sets up its service with the code,
+// then setup checks the shop software can reach it on this PC.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Message: String;
@@ -211,15 +248,33 @@ begin
     InstallError := Message;
     MsgBox('The sync agent could not be started:' + #13#10 + #13#10 + Message + #13#10 + #13#10 +
       'Nothing was synced. Fix the problem and run this setup again.', mbError, MB_OK);
+    Exit;
   end;
+
+  WizardForm.StatusLabel.Caption := 'Checking the billing software can reach the agent...';
+  if not ShopSoftwareReachesAgent(Message) then
+    ReachError := Message;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = wpFinished) and (InstallError <> '') then
+  if CurPageID <> wpFinished then
+    Exit;
+  if InstallError <> '' then
   begin
     WizardForm.FinishedHeadingLabel.Caption := 'The sync agent is not running';
     WizardForm.FinishedLabel.Caption := 'Setup copied the agent but could not start it:' + #13#10 + #13#10 +
       InstallError + #13#10 + #13#10 + 'Fix the problem and run this setup again.';
-  end;
+  end
+  else if ReachError <> '' then
+  begin
+    WizardForm.FinishedHeadingLabel.Caption := 'Installed, but the billing software can''t reach the agent';
+    WizardForm.FinishedLabel.Caption := 'The agent is running, but a call to {#AgentUrl} from this PC failed:' + #13#10 + #13#10 +
+      ReachError + #13#10 + #13#10 +
+      'Usually a proxy or the antivirus''s web protection is in the way: allow {#AgentUrl} there ' +
+      '(or exclude 127.83.66.1), then run this setup again to check.';
+  end
+  else
+    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10 + #13#10 +
+      'Checked: the billing software can reach the agent at {#AgentUrl}.';
 end;

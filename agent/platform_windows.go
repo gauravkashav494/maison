@@ -12,8 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -203,6 +201,19 @@ func serviceLoop(ctx context.Context, logf func(string, ...any)) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 
+	// The shop software's calls (localserver.go): on this PC only. What they send waits in the
+	// inbox for the next cycle; what they get comes from the outbox the last cycle wrote. It
+	// answers at its fixed address, the same on every PC; if another program holds it, it tries
+	// again every minute and the store is told meanwhile. The address is in the registry too, for
+	// software written against agents 1.4.3 to 1.4.5, which read it there: written again here, as
+	// those agents may have left another port in it.
+	if publishedLocalURL() != localURL() {
+		if err := publishLocalURL(localURL()); err != nil {
+			logf("%v", err)
+		}
+	}
+	go serveLocal(ctx, dir, localHandler(dir), logf)
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -254,9 +265,9 @@ func decodeSetupCode(code string) (apiURL, token string, err error) {
 }
 
 // checkSetupCode is everything the setup needs to know before installing, from the setup code
-// alone: whose store it is, where the billing software is (set in the store's panel), and that
-// the billing software answers there. Used by the console setup and the installer (check-code).
-// summary is one line for the person: the store and the software it reached.
+// alone: that it is valid and whose store it is, and that the agent's fixed address is free (or
+// already the agent's, when setup is run again). Used by the console setup and the installer
+// (check-code). summary is one line for the person: the store it reached.
 func checkSetupCode(code string) (apiURL, token, summary string, err error) {
 	apiURL, token, err = decodeSetupCode(strings.TrimSpace(code))
 	if err != nil {
@@ -269,49 +280,10 @@ func checkSetupCode(code string) (apiURL, token, summary string, err error) {
 	if err := api.Call("GET", "ping", nil, &ping); err != nil {
 		return "", "", "", fmt.Errorf("could not reach your online store with this code: %w", err)
 	}
-
-	local, err := localConfig(api)
-	if err != nil {
-		return "", "", "", err
+	if who := addressUser(localAddress); who != "" {
+		return "", "", "", fmt.Errorf("port %d at %s on this PC is held by %s, and the shop software must reach the agent there. Close %s or move it to another port, then run setup again", localPort, localHostIP, who, who)
 	}
-	software, err := checkLocalAPI(local)
-	if err != nil {
-		return "", "", "", err
-	}
-	return apiURL, token, fmt.Sprintf("online store %s and billing software %s", ping.Client, software), nil
-}
-
-// checkLocalAPI checks the billing software's API with GET /health and names the software. The
-// address and key come from the store's panel, so each failure says what to fix there.
-func checkLocalAPI(local *LocalAPI) (string, error) {
-	where := "in your store's panel (Shop software sync > Billing software connection)"
-	parsed, err := url.Parse(local.BaseURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return "", fmt.Errorf("the billing software's address %q is not a full address; correct it %s", local.BaseURL, where)
-	}
-
-	var health struct {
-		OK       bool   `json:"ok"`
-		Software string `json:"software"`
-		Version  string `json:"version"`
-	}
-	if err := local.Do("GET", "health", nil, nil, &health); err != nil {
-		var answer *localError
-		switch {
-		case isLocalStatus(err, http.StatusUnauthorized) || isLocalStatus(err, http.StatusForbidden):
-			return "", fmt.Errorf("the billing software refused the API key; check it with the software's developer and correct it %s", where)
-		case isLocalStatus(err, http.StatusNotFound):
-			return "", fmt.Errorf("something answers at %s, but not the billing software's API; check the address %s", local.BaseURL, where)
-		case errors.As(err, &answer):
-			return "", fmt.Errorf("the billing software answered with an error: %s", answer.Detail)
-		default:
-			return "", fmt.Errorf("nothing answered at %s. Check that the billing software is running on this PC (or on the shop's network), and that the address %s is right", local.BaseURL, where)
-		}
-	}
-	if !health.OK {
-		return "", errors.New(`the billing software answered, but its health check did not say "ok": true`)
-	}
-	return strings.TrimSpace(health.Software + " " + health.Version), nil
+	return apiURL, token, "online store " + ping.Client, nil
 }
 
 func secureFolder(dir string) error {
@@ -374,7 +346,7 @@ func removeService(manager *mgr.Mgr) error {
 
 // installerCommand runs one step for the installer and writes one line to --message-file: what
 // to show the person, or why it failed. The exit code says which: 0 is success. The setup code is
-// all it needs: the billing software's address and key come from the store's panel.
+// all it needs: the shop software calls the agent, so there is no address or key to ask for.
 //
 //	check-code --code EV1.… --message-file F
 //	install    --code EV1.… [--dir D] --message-file F
@@ -471,6 +443,10 @@ func install(config settings, folder *string) error {
 	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settingsJSON), 0o600); err != nil {
 		return err
 	}
+	// Where the shop software finds the agent (the service writes it again each time it starts).
+	if err := publishLocalURL(localURL()); err != nil {
+		return err
+	}
 
 	executable, err := os.Executable()
 	if err != nil {
@@ -506,6 +482,7 @@ func install(config settings, folder *string) error {
 	}
 
 	fmt.Println("\nInstalled in", dir)
+	fmt.Println("The shop software calls the agent at", localURL())
 	fmt.Println("The agent now starts with Windows, syncs every 5 minutes and updates itself.")
 	fmt.Println("You do not need to run this file again.")
 	return nil
@@ -526,6 +503,7 @@ func uninstall() error {
 	if err := removeService(manager); err != nil {
 		return err
 	}
+	unpublishLocalURL()
 	// Only a folder that is the agent's own is deleted.
 	if strings.EqualFold(filepath.Base(dir), folderName) && isAgentFolder(dir) {
 		if err := os.RemoveAll(dir); err != nil {

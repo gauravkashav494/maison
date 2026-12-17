@@ -65,7 +65,7 @@ try {
     )
     foreach ($build in $builds) {
         $env:CGO_ENABLED = '0'; $env:GOOS = 'windows'; $env:GOARCH = $build.Arch
-        $flags = "-X main.publicKeyBase64=$keyBase64" + $(if ($build.Channel) { " -X main.buildChannel=$($build.Channel)" } else { '' })
+        $flags = "-X main.publicKeyBase64=$keyBase64 -X main.releaseVersion=$Version" + $(if ($build.Channel) { " -X main.buildChannel=$($build.Channel)" } else { '' })
         & $build.Go build -trimpath -buildvcs=false -ldflags $flags -o (Join-Path $dist "ecomvision-agent-$($build.Name).exe") .
         if ($LASTEXITCODE -ne 0) { throw "Building the $($build.Name) agent failed." }
         Write-Host "Built ecomvision-agent-$($build.Name).exe"

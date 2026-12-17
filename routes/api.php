@@ -16,7 +16,6 @@ Route::prefix('sync/v1')->middleware(['throttle:600,1', AuthenticateSyncAgent::c
     Route::post('customers', [SyncController::class, 'customers']);
     Route::post('orders/status', [SyncController::class, 'orderStatuses']);
 
-    Route::get('agent/config', [SyncAgentController::class, 'config']);
     Route::get('agent/package', [SyncAgentController::class, 'package']);
     Route::get('agent/package/binary', [SyncAgentController::class, 'binary']);
     Route::post('agent/report', [SyncAgentController::class, 'report']);

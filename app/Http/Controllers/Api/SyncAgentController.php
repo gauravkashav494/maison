@@ -20,17 +20,6 @@ class SyncAgentController extends Controller
         return SyncAgent::forClient(app(ClientContext::class)->client());
     }
 
-    /**
-     * Where the agent finds the shop's billing software, as set in the panel. Read at install
-     * and every cycle, so the installer asks for nothing but the setup code.
-     */
-    public function config(SyncAccess $access): JsonResponse
-    {
-        $connection = $access->connection(app(ClientContext::class)->client());
-
-        return response()->json(['local_api_url' => $connection['url'], 'local_api_key' => $connection['key']]);
-    }
-
     public function package(Request $request, AgentPackage $package): JsonResponse
     {
         $arch = $this->arch($request);
@@ -71,6 +60,13 @@ class SyncAgentController extends Controller
             'counts' => ['nullable', 'array'],
             'errors' => ['nullable', 'array', 'max:50'],
             'errors.*' => ['string', 'max:1000'],
+            // Where the shop software calls the agent on its PC, shown in the panel.
+            'local_api_url' => ['nullable', 'string', 'max:100', 'regex:#^http://127\.(0\.0\.1|83\.66\.1):\d{1,5}/ecom/v1$#'],
+            // The release number and build, for people; updates go by agent_version (the fingerprint).
+            'agent_release' => ['nullable', 'string', 'max:20', 'regex:/^\d+\.\d+\.\d+$/'],
+            'agent_build' => ['nullable', 'string', Rule::in(AgentPackage::ARCHITECTURES)],
+            // When the shop software last called the agent: shows whether it really reaches it.
+            'shop_software_last_call' => ['nullable', 'date'],
         ]);
 
         $this->agent()->update([
@@ -78,6 +74,11 @@ class SyncAgentController extends Controller
             'last_seen_at' => now(),
             'last_report' => $data,
         ]);
+
+        // A report means this agent is installed and syncing: older setup codes are no longer needed.
+        if ($token = $request->attributes->get('sync_token')) {
+            app(SyncAccess::class)->retireOlderSetupCodes($token);
+        }
 
         return response()->json(['stored' => true]);
     }

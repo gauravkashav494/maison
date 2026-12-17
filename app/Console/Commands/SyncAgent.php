@@ -57,7 +57,8 @@ class SyncAgent extends Command
     {
         $this->table(['', ''], [
             ['Last seen', $agent->last_seen_at?->diffForHumans() ?? 'never'],
-            ['Agent version', substr((string) $agent->agent_version, 0, 12) ?: '-'],
+            ['Agent version', SyncAccess::agentVersion($agent) ?? '-'],
+            ['Build fingerprint', substr((string) $agent->agent_version, 0, 12) ?: '-'],
             ['Last result', $agent->last_report['message'] ?? '-'],
             ['Counts', json_encode($agent->last_report['counts'] ?? [])],
         ]);

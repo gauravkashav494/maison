@@ -30,8 +30,8 @@
     </p>
 
     <ol class="list-decimal space-y-1 ps-5">
-        <li>Make sure <span class="font-medium">Billing software connection</span> on this page has the billing software's API address and key.</li>
-        <li>Download the installer from <span class="font-medium">Download the agent</span> on this page and run it on the shop PC.</li>
-        <li>Paste this code when it asks. That is all it asks: it checks it can reach the store and the billing software before it installs.</li>
+        <li>Download the installer from <span class="font-medium">Download the agent</span> on this page and run it on the PC that runs the billing software.</li>
+        <li>Paste this code when it asks. That is all it asks: it checks it can reach the store before it installs.</li>
+        <li>The billing software then sends and gets its data through the agent on that PC (http://127.83.66.1:8766/ecom/v1). It needs no key: the agent signs in to the store for it.</li>
     </ol>
 </div>

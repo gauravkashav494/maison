@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,7 +26,7 @@ type fakeServer struct {
 	orders    []map[string]any
 	customers []map[string]any
 	products  []map[string]any
-	config    map[string]any // GET agent/config: the billing software connection set in the panel
+	down      map[string]bool // endpoints that answer 503, as when EcomVision cannot be reached
 	reject    map[string]bool
 	received  map[string][]map[string]any
 	acks      []map[string]any
@@ -38,8 +39,9 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	switch {
-	case path == "/agent/config":
-		json.NewEncoder(w).Encode(f.config)
+	case f.down[path]:
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte(`{"message":"down"}`))
 	case path == "/agent/report":
 		f.reports = append(f.reports, body)
 		w.Write([]byte(`{}`))
@@ -271,27 +273,20 @@ func TestCycleCountsACrash(t *testing.T) {
 	}
 }
 
-// Runs against a real EcomVision server when EV_E2E_API and EV_E2E_TOKEN are set, with a fake
-// shop software API on this side.
+// Runs against a real EcomVision server when EV_E2E_API and EV_E2E_TOKEN are set: the web order
+// it has waiting reaches the outbox the shop software gets.
 func TestAgainstRealServer(t *testing.T) {
 	base, token := os.Getenv("EV_E2E_API"), os.Getenv("EV_E2E_TOKEN")
 	if base == "" {
 		t.Skip("EV_E2E_API is not set")
 	}
 
-	shop := newFakeShop()
-	for _, list := range []string{"products", "customers", "stock"} {
-		shop.lists[list] = [][]map[string]any{}
-	}
-	shopServer := httptest.NewServer(shop)
-	t.Cleanup(shopServer.Close)
-	engine := &Engine{API: NewAPI(base, token), Local: NewLocalAPI(shopServer.URL+"/", "k"), StatePath: filepath.Join(t.TempDir(), "state.json"), Version: "e2e"}
-
+	engine := &Engine{API: NewAPI(base, token), StatePath: filepath.Join(t.TempDir(), "state.json"), Version: "e2e"}
 	if err := engine.Run(); err != nil {
 		t.Fatal(err)
 	}
-	if shop.orders["ME-E2E"] == nil {
-		t.Fatal("web order not sent to the shop software")
+	if outbox := readOutbox(t, filepath.Dir(engine.StatePath), "orders"); !strings.Contains(fmt.Sprint(outbox), "ME-E2E") {
+		t.Fatalf("web order not offered to the shop software: %v", outbox)
 	}
 
 	// A real build, signed by the real command and verified by the real updater.

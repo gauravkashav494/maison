@@ -1,38 +1,37 @@
 # Demo shop software
 
-A stand-in for a shop's billing software. It provides the API in
-[docs/LOCAL-API.md](../../docs/LOCAL-API.md), so the sync agent can be installed and tested end to
-end before the real software's developer has built theirs. It is also a working example for that
-developer. It is not part of the Laravel app and never runs on the live server.
+A stand-in for a shop's billing software. It makes the calls in
+[docs/LOCAL-API.md](../../docs/LOCAL-API.md) to the sync agent on the same PC, so the agent can be
+tested end to end before the real software's developer has built theirs. It is also a working
+example for that developer: `demo_sync()` in `shop-lib.php` is the whole integration. It is not
+part of the Laravel app and never runs on the live server.
 
 ## Run it
 
-From the project folder, in a terminal you leave open:
+1. Install the agent on this PC with a setup code from the store's panel (Shop software sync).
+   The agent answers the shop software at `http://127.83.66.1:8766/ecom/v1`, the same on every
+   shop PC. There is nothing to configure: no address and no key.
+2. From the project folder:
 
 ```
-php -S 127.0.0.1:8765 tools/demo-shop/server.php
+php tools/demo-shop/shop.php sync
 ```
 
-Each call the agent makes is printed there. In the store's panel, open Shop software sync →
-**Billing software connection** and enter:
-
-| Field | Enter |
-|---|---|
-| API address | `http://localhost:8765/ecom/v1` (the standard address, already filled in) |
-| API key | `demo-key` (or what you set in `DEMO_SHOP_KEY` before starting it) |
-
-Then run the installer: it asks only for the setup code.
+That sends the shop's products, customers and stock to the agent, and saves the web orders, the
+products made on the website and the online sign-ups the agent has waiting, then confirms them.
+The agent passes it all on at its next cycle (every 5 minutes; restart its service to sync now).
 
 The shop's data is kept in `tools/demo-shop/data.json`, created from sample data on first use:
 an item with a SKU, one without, a T-shirt sold in two variants, and two customers.
 
 ## Play the shop
 
-`php tools/demo-shop/shop.php <command>` does what staff do at the counter. Changes reach the
-online store on the agent's next cycle (every 5 minutes; restart the agent's service to sync now).
+`php tools/demo-shop/shop.php <command>` does what staff do at the counter, and sends the change
+to the agent at once. If the agent can't be reached, the change waits for the next `sync`.
 
 | Command | What it does |
 |---|---|
+| `sync` | Gets what is waiting for the shop, sends what the shop has |
 | `list` | Items, stock, customers and web orders |
 | `sell ITM-1001 2` | A counter sale; the store shows "Sold in shop" |
 | `receive ITM-2040 TEE-BLK-M 5 GRN-2231` | Goods received, with a note |
@@ -45,9 +44,10 @@ online store on the agent's next cycle (every 5 minutes; restart the agent's ser
 
 An item sold in variants takes the variant's SKU after the item id.
 
-## What it does with the agent's calls
+## What it does with what it gets
 
-As LOCAL-API.md asks: a web order is saved and its stock taken off together, and the same order
-number sent again answers `exists`. A cancelled order puts its stock back once. Products and
-customers made on the website are found by `external_id`, then SKU (or phone, then email), and
-added when new.
+As LOCAL-API.md asks: a new web order is saved and its stock taken off together, and confirmed
+with its own sale id. An order it already has (same number) is updated instead; a cancelled one
+puts its stock back once. Products and customers made on the website are matched by SKU (or
+phone, then email), added when new, and confirmed with the shop's own id. Something still
+listed on the next sync is simply found again and confirmed again.

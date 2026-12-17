@@ -241,4 +241,8 @@ func runCycle(ctx context.Context, updater *Updater, logf func(string, ...any)) 
 // agent only ever updates to a Windows 7 build: the normal builds need Windows 10.
 var buildChannel string
 
+// releaseVersion is the release number ("1.4.4") set at build time by agent/release.ps1, reported
+// so the panel can show it. Updates go by the program's fingerprint, not by this.
+var releaseVersion string
+
 func currentArch() string { return runtime.GOARCH + buildChannel }

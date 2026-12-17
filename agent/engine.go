@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,10 +21,15 @@ const (
 
 type agentState struct {
 	Sent map[string]map[string]string `json:"sent"`
-	// Per local list, the newest updated_at received (the shop PC's clock) and when the agent last
-	// read the whole list.
-	Since map[string]string `json:"since,omitempty"`
-	Full  map[string]string `json:"full,omitempty"`
+	// Per feed (orders, products, customers), what the shop software was offered in the outbox,
+	// by the key it confirms with (an order's number, else the online id): the feed record and
+	// version to acknowledge when it does.
+	Waiting map[string]map[string]feedRecord `json:"waiting,omitempty"`
+}
+
+type feedRecord struct {
+	ID      int64 `json:"id"`
+	Version int64 `json:"version"`
 }
 
 type result struct {
@@ -36,14 +42,17 @@ type resultsResponse struct {
 	Results []result `json:"results"`
 }
 
-// Engine runs one sync cycle between EcomVision (API) and the shop software's own API (Local,
-// docs/LOCAL-API.md). Local is read from EcomVision at the start of the cycle when not set.
+// Engine runs one sync cycle between EcomVision (API) and the shop software, which calls the
+// agent (localserver.go): it sends what the shop software posted to the inbox, and fills the
+// outbox with what is waiting for it. Both folders sit next to StatePath.
 type Engine struct {
 	API       *API
-	Local     *LocalAPI
 	StatePath string
 	Version   string
-	Now       func() time.Time // the agent's clock, for the daily full read; time.Now when nil
+	Now       func() time.Time // the agent's clock, for the status it reports; time.Now when nil
+	LocalURL  string           // where the shop software calls the agent, reported for the panel
+	Release   string           // the release number ("1.4.4"), reported for the panel
+	Build     string           // which build: amd64, 386, amd64-win7 or 386-win7
 
 	state  agentState
 	errors []string
@@ -94,13 +103,27 @@ func (e *Engine) Run() error {
 	if reportErrors == nil {
 		reportErrors = []string{}
 	}
-	reportErr := e.API.Call("POST", "agent/report", map[string]any{
+	report := map[string]any{
 		"agent_version": e.Version,
 		"ok":            len(e.errors) == 0,
 		"message":       message,
 		"counts":        e.counts,
 		"errors":        reportErrors,
-	}, nil)
+	}
+	if e.LocalURL != "" {
+		report["local_api_url"] = e.LocalURL
+	}
+	if e.Release != "" {
+		report["agent_release"] = e.Release
+		report["agent_build"] = e.Build
+	}
+	// When the shop software last called the agent (localserver.go), for the panel.
+	if data, err := os.ReadFile(filepath.Join(e.agentDir(), lastCallFile)); err == nil {
+		if at, err := time.Parse(time.RFC3339, strings.TrimSpace(string(data))); err == nil {
+			report["shop_software_last_call"] = at.Format(time.RFC3339)
+		}
+	}
+	reportErr := e.API.Call("POST", "agent/report", report, nil)
 	if err != nil {
 		return err
 	}
@@ -109,14 +132,6 @@ func (e *Engine) Run() error {
 
 func (e *Engine) cycle(message *string) error {
 	e.readState()
-	if e.Local == nil {
-		local, err := localConfig(e.API)
-		if err != nil {
-			*message = "The billing software's connection is not set in the store's panel."
-			return err
-		}
-		e.Local = local
-	}
 	return e.localCycle(message)
 }
 
@@ -130,11 +145,8 @@ func (e *Engine) readState() {
 	if e.state.Sent == nil {
 		e.state.Sent = map[string]map[string]string{}
 	}
-	if e.state.Since == nil {
-		e.state.Since = map[string]string{}
-	}
-	if e.state.Full == nil {
-		e.state.Full = map[string]string{}
+	if e.state.Waiting == nil {
+		e.state.Waiting = map[string]map[string]feedRecord{}
 	}
 }
 
@@ -264,7 +276,10 @@ func (e *Engine) sendBatches(name, endpoint, keyField string, pending []map[stri
 
 // ---- EcomVision to local ----------------------------------------------------------------
 
-func (e *Engine) feed(resource string, handle func(map[string]any) (any, error)) error {
+// fetchFeed reads every record of a feed that EcomVision has for the shop (changes/{resource}),
+// without acknowledging any: a record stays in the feed until the shop software confirms it.
+func (e *Engine) fetchFeed(resource string) ([]map[string]any, error) {
+	rows := []map[string]any{}
 	after := int64(0)
 	for {
 		var page struct {
@@ -272,45 +287,38 @@ func (e *Engine) feed(resource string, handle func(map[string]any) (any, error))
 			HasMore bool             `json:"has_more"`
 		}
 		if err := e.API.Call("GET", fmt.Sprintf("changes/%s?limit=100&after_id=%d", resource, after), nil, &page); err != nil {
-			return err
+			return nil, err
 		}
-
-		acks := []map[string]any{}
 		for _, row := range page.Data {
 			id, _ := number(row["id"])
-			version, _ := number(row["version"])
 			after = int64(id)
-
-			external, err := handle(row)
-			if err != nil {
-				e.fail("%s %d: %v", resource, int64(id), err)
-				continue
-			}
-
-			ack := map[string]any{"id": int64(id), "version": int64(version)}
-			if filled(external) {
-				ack["external_id"] = text(external)
-			}
-			acks = append(acks, ack)
-			e.counts[resource+".received"]++
+			rows = append(rows, row)
 		}
-
-		if len(acks) > 0 {
-			var response resultsResponse
-			if err := e.API.Call("POST", "changes/"+resource+"/ack", map[string]any{"items": acks}, &response); err != nil {
-				return err
-			}
-			for _, outcome := range response.Results {
-				if outcome.Result == "rejected" {
-					e.fail("%s ack %s: %s", resource, text(outcome.Key), outcome.Error)
-				}
-			}
-		}
-
-		if !page.HasMore {
-			return nil
+		if !page.HasMore || len(page.Data) == 0 {
+			return rows, nil
 		}
 	}
+}
+
+// ackFeed tells EcomVision the shop now has these records: each is {id, version, external_id?},
+// external_id being the shop software's own id for it.
+func (e *Engine) ackFeed(resource string, acks []map[string]any) error {
+	for start := 0; start < len(acks); start += batchSize {
+		end := start + batchSize
+		if end > len(acks) {
+			end = len(acks)
+		}
+		var response resultsResponse
+		if err := e.API.Call("POST", "changes/"+resource+"/ack", map[string]any{"items": acks[start:end]}, &response); err != nil {
+			return err
+		}
+		for _, outcome := range response.Results {
+			if outcome.Result == "rejected" {
+				e.fail("%s confirm %s: %s", resource, text(outcome.Key), outcome.Error)
+			}
+		}
+	}
+	return nil
 }
 
 func lineSku(line map[string]any) string {

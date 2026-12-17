@@ -15,6 +15,9 @@ use Filament\Schemas\Components\Section;
  */
 class SyncStatus
 {
+    /** Where the shop software calls the agent: the same on every shop PC (agent/localserver.go). */
+    public const AGENT_URL = SyncAccess::AGENT_URL;
+
     public static function section(): Section
     {
         $status = fn (Client $r) => app(SyncAccess::class)->status($r);
@@ -50,17 +53,21 @@ class SyncStatus
                 TextEntry::make('sync_errors')->label('Errors')->inlineLabel()->color('danger')->listWithLineBreaks()->bulleted()
                     ->state(fn (Client $r) => $report($r)['errors'] ?? [])
                     ->visible(fn (Client $r) => ($report($r)['errors'] ?? []) !== []),
-                TextEntry::make('sync_version')->label('Agent version')->inlineLabel()->fontFamily('mono')->size('sm')
-                    ->state(fn (Client $r) => ($version = $status($r)['agent']?->agent_version) ? substr($version, 0, 12) : null)
-                    ->tooltip(fn (Client $r) => $status($r)['agent']?->agent_version)
+                TextEntry::make('sync_version')->label('Agent version')->inlineLabel()
+                    ->state(fn (Client $r) => SyncAccess::agentVersion($status($r)['agent']))
+                    ->tooltip(fn (Client $r) => ($fingerprint = $status($r)['agent']?->agent_version) ? 'Build fingerprint '.$fingerprint : null)
                     ->placeholder('—'),
-                TextEntry::make('sync_connection')->label('Billing software')->inlineLabel()
-                    ->state(fn (Client $r) => app(SyncAccess::class)->connection($r)['url'])
-                    ->fontFamily('mono')->size('sm')
-                    ->helperText(fn (Client $r) => app(SyncAccess::class)->connection($r)['key'] === null
-                        ? 'No API key yet: use Billing software connection to add it, before installing.'
-                        : 'API key saved.')
-                    ->color(fn (Client $r) => app(SyncAccess::class)->connection($r)['key'] === null ? 'danger' : null),
+                TextEntry::make('sync_last_call')->label('Billing software last called')->inlineLabel()
+                    ->state(fn (Client $r) => SyncAccess::shopSoftwareCall($status($r)['agent'])['text'] ?? null)
+                    ->color(fn (Client $r) => SyncAccess::shopSoftwareCall($status($r)['agent'])['color'] ?? null)
+                    ->helperText(fn (Client $r) => SyncAccess::shopSoftwareCall($status($r)['agent'])['help'] ?? null)
+                    ->placeholder('—'),
+                TextEntry::make('sync_local_url')->label('Shop software calls')->inlineLabel()->fontFamily('mono')->size('sm')
+                    ->state(fn (Client $r) => $report($r)['local_api_url'] ?? null)
+                    ->helperText(fn (Client $r) => ($url = $report($r)['local_api_url'] ?? null) && $url !== self::AGENT_URL
+                        ? 'An agent from before 1.4.6. Install the latest one on the shop PC, so it answers at '.self::AGENT_URL.' like every shop.'
+                        : null)
+                    ->placeholder('—'),
                 TextEntry::make('sync_access')->label('Access codes')->inlineLabel()
                     ->state(fn (Client $r) => match ($count = app(SyncAccess::class)->activeTokens($r)) {
                         0 => 'None active',

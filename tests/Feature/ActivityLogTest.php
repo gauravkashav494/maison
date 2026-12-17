@@ -757,33 +757,6 @@ class ActivityLogTest extends TestCase
         $this->assertNull($line->changes); // the code itself is never kept
     }
 
-    public function test_setting_the_billing_software_connection_is_logged_and_the_key_is_never_kept(): void
-    {
-        $this->enterAdminPanel();
-
-        Livewire::test(ViewClient::class, ['record' => $this->alpha->getRouteKey()])
-            ->callAction('syncConnection', ['url' => 'http://localhost:9000/api', 'key' => 'secret-key-123'])
-            ->assertHasNoFormErrors();
-
-        $line = $this->lastLine();
-        $this->assertSame('updated', $line->action);
-        $this->assertSame('changed the billing software connection of client "Alpha": API address and API key', $line->description);
-        $this->assertSame($this->alpha->id, $line->client_id);
-        $this->assertSame('http://localhost:9000/api', $line->changes[0]['new']);
-        $this->assertStringNotContainsString('secret-key-123', json_encode($line->changes));
-        $this->assertSame('hidden', ActivityTable::rows($line)[1]['new']);
-
-        // The key is required until one is saved; then a blank keeps it and nothing is logged.
-        Livewire::test(ViewClient::class, ['record' => $this->beta->getRouteKey()])
-            ->callAction('syncConnection', ['url' => 'http://localhost:8765/ecom/v1', 'key' => ''])
-            ->assertHasFormErrors(['key' => 'required']);
-        $count = PlatformActivity::count();
-        Livewire::test(ViewClient::class, ['record' => $this->alpha->getRouteKey()])
-            ->callAction('syncConnection', ['url' => 'http://localhost:9000/api', 'key' => ''])
-            ->assertHasNoFormErrors();
-        $this->assertSame($count, PlatformActivity::count());
-    }
-
     public function test_revoking_sync_access_is_logged_and_leaves_other_clients_connected(): void
     {
         SyncToken::issue($this->alpha, 'agent');
@@ -796,7 +769,7 @@ class ActivityLogTest extends TestCase
         $this->assertSame(1, SyncToken::active()->where('client_id', $this->beta->id)->count());
         $line = $this->lastLine();
         $this->assertSame('revoked', $line->action);
-        $this->assertSame('revoked the shop software sync access of client "Alpha"', $line->description);
+        $this->assertSame('disconnected the shop PC of client "Alpha"', $line->description);
         $this->assertSame($this->alpha->id, $line->client_id);
         $this->assertSame('Revoked', ActivityTable::ACTIONS['revoked']);
     }
@@ -895,7 +868,7 @@ class ActivityLogTest extends TestCase
 
         Livewire::test(ShopSoftwareSync::class)->callAction('revokeSync');
         $this->assertSame(0, SyncToken::active()->where('client_id', $this->alpha->id)->count());
-        $this->assertSame('revoked the shop software sync access of client "Alpha"', $this->lastLine()->description);
+        $this->assertSame('disconnected the shop PC of client "Alpha"', $this->lastLine()->description);
         $this->assertSame($this->alpha->id, $this->lastLine()->client_id);
     }
 

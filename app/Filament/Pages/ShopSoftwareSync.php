@@ -57,7 +57,6 @@ class ShopSoftwareSync extends Page
         // The downloads are in the status section, with this computer's build highlighted
         // (SyncStatus, ManagesSyncAgent::downloadAgentamd64Action()).
         return [
-            $this->connectionAction()->button()->color('gray'),
             $this->setupCodeAction()->button()->color('primary'),
             $this->revokeSyncAction(),
         ];

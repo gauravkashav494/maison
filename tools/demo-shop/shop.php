@@ -1,9 +1,11 @@
 <?php
 
 /*
- * Demo shop counter: does what staff do in a shop's billing software, so the changes reach the
- * online store on the agent's next cycle. From the project folder:
+ * Demo shop counter: does what staff do in a shop's billing software. Each change is sent to the
+ * agent on this PC at once, as the real software would, and reaches the online store on the
+ * agent's next cycle. From the project folder:
  *
+ *     php tools/demo-shop/shop.php sync
  *     php tools/demo-shop/shop.php list
  *     php tools/demo-shop/shop.php sell ITM-1001 2
  *     php tools/demo-shop/shop.php receive ITM-2040 TEE-BLK-M 5 GRN-2231
@@ -17,7 +19,21 @@
 
 require __DIR__.'/shop-lib.php';
 
-const NEXT_SYNC = "The online store gets this on the agent's next sync, within 5 minutes.";
+/**
+ * Syncs with the agent (demo_sync) and says what it did. When the agent can't be reached, the
+ * change waits here for the next sync.
+ */
+function sync_now(): void
+{
+    try {
+        foreach (demo_sync() as $line) {
+            echo '  '.$line.PHP_EOL;
+        }
+        echo "The online store gets it on the agent's next sync, within 5 minutes.".PHP_EOL;
+    } catch (RuntimeException $problem) {
+        echo 'Not sent yet: '.$problem->getMessage().PHP_EOL.'It is sent on the next sync (php tools/demo-shop/shop.php sync).'.PHP_EOL;
+    }
+}
 
 $args = array_slice($argv, 1);
 $command = array_shift($args) ?? 'help';
@@ -58,7 +74,7 @@ function stock(array $args, string $reason, bool $set = false): void
         return [$record['on_hand'], $data['products'][$item]];
     });
     echo "{$item}".($sku ? " {$sku}" : '')." now {$after} in stock ({$reason}).".PHP_EOL;
-    echo NEXT_SYNC.PHP_EOL;
+    sync_now();
 }
 
 /** Moves a web order on from the counter, for GET /order-status. */
@@ -74,14 +90,19 @@ function order_status(array $args, string $status): void
         $order['carrier'] = $args[1] ?? $order['carrier'];
         $order['tracking_number'] = $args[2] ?? $order['tracking_number'];
         $order['status_updated_at'] = demo_now();
+        $order['status_unsent'] = true;
 
         return $order;
     });
     echo "{$number} is now {$status}.".PHP_EOL;
-    echo NEXT_SYNC.PHP_EOL;
+    sync_now();
 }
 
 switch ($command) {
+    case 'sync':
+        sync_now();
+        break;
+
     case 'list':
         $data = demo_transaction(fn (array &$data) => $data);
         echo 'Items'.PHP_EOL;
@@ -135,7 +156,7 @@ switch ($command) {
             return $data['products'][$item];
         });
         echo "{$item} now sells at Rs {$price} including GST.".PHP_EOL;
-        echo NEXT_SYNC.PHP_EOL;
+        sync_now();
         break;
 
     case 'add':
@@ -148,13 +169,13 @@ switch ($command) {
                 'category_3' => null, 'category_4' => null, 'is_active' => true, 'mrp' => null, 'tax_rate' => 18,
                 'hsn_code' => null, 'price_incl_tax' => $price, 'price_excl_tax' => null, 'sku' => $args[2] ?? null,
                 'unit' => 'pcs', 'variants' => [], 'updated_at' => demo_now(),
-                'on_hand' => (int) ($args[3] ?? 0), 'stock_reason' => 'received', 'stock_note' => 'Opening stock', 'stock_updated_at' => demo_now(),
+                'on_hand' => (int) ($args[3] ?? 0), 'stock_reason' => 'received', 'stock_note' => 'Opening stock', 'stock_updated_at' => demo_now(), 'stock_unsent' => true,
             ];
 
             return $data['products'][$id];
         });
         echo "Added {$product['external_id']}: {$name}.".PHP_EOL;
-        echo NEXT_SYNC.PHP_EOL;
+        sync_now();
         break;
 
     case 'dispatch':
@@ -168,13 +189,14 @@ switch ($command) {
     case 'reset':
         @unlink(DEMO_DATA);
         demo_transaction(fn (array &$data) => null);
-        echo 'Back to the sample data. The agent sends everything again on its next full read.'.PHP_EOL;
+        echo 'Back to the sample data. Run sync to send it all again.'.PHP_EOL;
         break;
 
     default:
         echo <<<'HELP'
-        Demo shop counter. The agent picks every change up on its next cycle (every 5 minutes).
+        Demo shop counter. Each change is sent to the agent on this PC at once.
 
+          sync                                  get web orders, send products, stock and customers
           list                                  items, stock, customers and web orders
           sell <item> [variant SKU] <qty>       a counter sale
           receive <item> [variant SKU] <qty> [note]   goods received

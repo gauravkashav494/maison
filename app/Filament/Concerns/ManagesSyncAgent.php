@@ -3,10 +3,8 @@
 namespace App\Filament\Concerns;
 
 use App\Models\Client;
-use App\Models\SyncAgent;
 use App\Sync\SyncAccess;
 use Filament\Actions\Action;
-use Filament\Forms\Components\TextInput;
 use Filament\Notifications\Notification;
 use RuntimeException;
 
@@ -38,36 +36,7 @@ trait ManagesSyncAgent
      */
     protected function syncAgentActions(): array
     {
-        return [$this->connectionAction(), $this->setupCodeAction(), $this->revokeSyncAction()];
-    }
-
-    /**
-     * Where the agent finds the shop's billing software: its API address and key, from the
-     * software's developer. The agent reads them at install and every cycle, so the installer
-     * asks only for the setup code, and a change here needs no reinstall.
-     */
-    protected function connectionAction(): Action
-    {
-        return Action::make('syncConnection')
-            ->label('Billing software connection')
-            ->icon('heroicon-o-computer-desktop')
-            ->authorize(fn () => $this->canManageSync())
-            ->modalHeading('Billing software connection')
-            ->modalDescription('Where the sync agent finds the shop\'s billing software. The software\'s developer gives you both. The agent picks up a change on its next sync; nothing needs reinstalling.')
-            ->fillForm(fn () => ['url' => app(SyncAccess::class)->connection($this->syncClient())['url']])
-            ->schema([
-                TextInput::make('url')->label('API address')->required()->maxLength(500)
-                    ->url()->rule('starts_with:http://,https://')
-                    ->helperText('The standard address is '.SyncAgent::DEFAULT_LOCAL_API_URL.'. Change it only if the developer gave you another.'),
-                TextInput::make('key')->label('API key')->password()->revealable()->maxLength(255)
-                    ->required(fn () => app(SyncAccess::class)->connection($this->syncClient())['key'] === null)
-                    ->placeholder(fn () => app(SyncAccess::class)->connection($this->syncClient())['key'] !== null ? 'Saved. Leave blank to keep it.' : null),
-            ])
-            ->modalSubmitActionLabel('Save')
-            ->action(function (array $data) {
-                app(SyncAccess::class)->saveConnection($this->syncClient(), $data['url'], $data['key'] ?? null);
-                Notification::make()->success()->title('Billing software connection saved')->send();
-            });
+        return [$this->setupCodeAction(), $this->revokeSyncAction()];
     }
 
     /** A new setup code for the shop PC's agent, shown once in showSetupCode. */
@@ -80,7 +49,7 @@ trait ManagesSyncAgent
             ->requiresConfirmation()
             ->modalIcon('heroicon-o-key')
             ->modalHeading(fn () => 'Create a setup code for '.$this->syncClient()->name.'?')
-            ->modalDescription('It is pasted into the sync agent when it is installed on the shop PC. It works like a password and is shown only once. Codes made earlier keep working until sync access is revoked.')
+            ->modalDescription('It is pasted into the sync agent when it is installed on the shop PC. It works like a password and is shown only once. Once the agent installed with it syncs, codes made before it stop working by themselves.')
             ->modalSubmitActionLabel('Create code')
             ->action(function () {
                 try {
@@ -149,19 +118,19 @@ trait ManagesSyncAgent
     protected function revokeSyncAction(): Action
     {
         return Action::make('revokeSync')
-            ->label('Revoke sync access')
+            ->label('Disconnect shop PC')
             ->icon('heroicon-o-no-symbol')
             ->color('danger')
             ->authorize(fn () => $this->canManageSync())
             ->visible(fn () => app(SyncAccess::class)->activeTokens($this->syncClient()) > 0)
             ->requiresConfirmation()
-            ->modalHeading(fn () => 'Revoke sync access for '.$this->syncClient()->name.'?')
-            ->modalDescription('The shop PC\'s agent stops syncing at once. Other stores are not affected. To connect the shop again, create a new setup code and run the agent\'s setup with it.')
-            ->modalSubmitActionLabel('Revoke')
+            ->modalHeading(fn () => 'Disconnect the shop PC from '.$this->syncClient()->name.'?')
+            ->modalDescription('The agent on the shop PC stops syncing at once, and every setup code made so far stops working. Use this if the PC was replaced, lost or sold, or a code reached the wrong person. Other stores are not affected. To connect the shop again, create a new setup code and run the agent\'s setup with it.')
+            ->modalSubmitActionLabel('Disconnect')
             ->action(function () {
-                $count = app(SyncAccess::class)->revoke($this->syncClient());
-                Notification::make()->success()->title('Sync access revoked')
-                    ->body($count === 1 ? 'The agent can no longer sync.' : "{$count} access codes revoked.")->send();
+                app(SyncAccess::class)->revoke($this->syncClient());
+                Notification::make()->success()->title('Shop PC disconnected')
+                    ->body('The agent can no longer sync, and no earlier setup code works.')->send();
             });
     }
 }

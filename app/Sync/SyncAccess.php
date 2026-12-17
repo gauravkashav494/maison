@@ -7,6 +7,7 @@ use App\Models\SyncAgent;
 use App\Models\SyncToken;
 use App\Support\Activity\ActivityLog;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Carbon;
 use RuntimeException;
 
 /**
@@ -16,6 +17,9 @@ use RuntimeException;
  */
 class SyncAccess
 {
+    /** Where the shop software calls the agent: the same on every shop PC (agent/localserver.go). */
+    public const AGENT_URL = 'http://127.83.66.1:8766/ecom/v1';
+
     public function __construct(private readonly AgentPackage $package) {}
 
     /** Why no setup code can be made right now, or null when one can. */
@@ -52,47 +56,22 @@ class SyncAccess
     }
 
     /**
-     * Where the client's agent finds the shop's billing software. The agent reads this every
-     * cycle (GET agent/config), so a change here reaches the shop PC with no reinstall.
-     *
-     * @return array{url: string, key: ?string}
+     * Once an agent installed with a setup code has synced, the client's older setup codes are
+     * retired, so only the agent in use can reach the store: an old PC, or a code shared earlier,
+     * stops working without anyone having to revoke it. Codes made later (not installed yet) and
+     * tokens from `sync:token` are kept. Done by the agent, not a panel account, so not logged.
      */
-    public function connection(Client $client): array
+    public function retireOlderSetupCodes(SyncToken $current): int
     {
-        $agent = SyncAgent::query()->where('client_id', $client->id)->first();
-
-        return ['url' => $agent?->local_api_url ?: SyncAgent::DEFAULT_LOCAL_API_URL, 'key' => $agent?->local_api_key ?: null];
-    }
-
-    /** Saves the billing software's API address, and its key unless $key is blank (kept as it is). */
-    public function saveConnection(Client $client, string $url, ?string $key): void
-    {
-        $agent = SyncAgent::forClient($client);
-        $before = $this->connection($client);
-        $url = rtrim(trim($url), '/');
-        $key = filled($key) ? trim($key) : null;
-
-        $changes = [];
-        if ($url !== $before['url']) {
-            $changes[] = ['field' => 'local_api_url', 'label' => 'API address', 'old' => $before['url'], 'new' => $url];
-        }
-        if ($key !== null && $key !== $before['key']) {
-            // Named, never kept: secrets are not stored in the log.
-            $changes[] = ['field' => 'local_api_key', 'label' => 'API key', 'old' => null, 'new' => null, 'secret' => true];
-        }
-        if ($changes === []) {
-            return;
+        if ($current->name !== 'agent') {
+            return 0;
         }
 
-        $agent->update(['local_api_url' => $url] + ($key !== null ? ['local_api_key' => $key] : []));
-
-        $log = app(ActivityLog::class);
-        $log->record(
-            'updated',
-            'changed the billing software connection of '.$log->describer()->reference($client).': '.implode(' and ', array_column($changes, 'label')),
-            $client,
-            $changes,
-        );
+        return SyncToken::active()
+            ->where('client_id', $current->client_id)
+            ->where('name', 'agent')
+            ->where('id', '<', $current->id)
+            ->update(['revoked_at' => now()]);
     }
 
     /** Revokes every token the client's agents use; returns how many. */
@@ -102,7 +81,7 @@ class SyncAccess
 
         if ($count > 0) {
             $log = app(ActivityLog::class);
-            $log->record('revoked', 'revoked the shop software sync access of '.$log->describer()->reference($client), $client);
+            $log->record('revoked', 'disconnected the shop PC of '.$log->describer()->reference($client), $client);
         }
 
         return $count;
@@ -143,6 +122,51 @@ class SyncAccess
         $log->record('downloaded', 'downloaded the sync agent installer for '.self::windows($arch).' for '.$log->describer()->reference($client), $client);
 
         return $this->package->installerPath($arch);
+    }
+
+    /**
+     * The agent's version as a person reads it: "1.4.4 · 64-bit Windows 10 / 11". Agents from
+     * before 1.4.5 report only their build fingerprint, shown short.
+     */
+    public static function agentVersion(?SyncAgent $agent): ?string
+    {
+        $report = $agent?->last_report ?? [];
+        if ($release = $report['agent_release'] ?? null) {
+            $build = $report['agent_build'] ?? null;
+
+            return $release.($build && in_array($build, AgentPackage::ARCHITECTURES, true) ? ' · '.self::windows($build) : '');
+        }
+
+        return $agent?->agent_version ? 'Older build ('.substr($agent->agent_version, 0, 12).')' : null;
+    }
+
+    /**
+     * When the shop's billing software last called the agent, as the panel shows it: whether its
+     * integration really reaches the agent on that PC. Null until the agent has synced.
+     *
+     * @return array{text: string, color: string, help: ?string}|null
+     */
+    public static function shopSoftwareCall(?SyncAgent $agent): ?array
+    {
+        if (! $agent?->last_seen_at) {
+            return null;
+        }
+        $report = $agent->last_report ?? [];
+        $release = $report['agent_release'] ?? null;
+        if (! $release || version_compare($release, '1.4.7', '<')) {
+            return ['text' => 'Not reported', 'color' => 'gray', 'help' => 'Shown by agent 1.4.7 or later. Install the latest one on the shop PC.'];
+        }
+        if (! ($at = $report['shop_software_last_call'] ?? null)) {
+            return ['text' => 'Never', 'color' => 'warning',
+                'help' => 'The billing software has not called the agent yet. Its sync must run on the shop PC and call '.self::AGENT_URL.'.'];
+        }
+        $at = Carbon::parse($at);
+        if ($at->lt(now()->subDay())) {
+            return ['text' => $at->diffForHumans(), 'color' => 'warning',
+                'help' => 'No call for over a day. Check that the billing software\'s sync is running on the shop PC.'];
+        }
+
+        return ['text' => $at->diffForHumans(), 'color' => 'success', 'help' => null];
     }
 
     public static function windows(string $arch): string

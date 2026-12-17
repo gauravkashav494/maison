@@ -8,17 +8,19 @@ How EcomVision exchanges products, stock, orders and customers with a client's l
 ## 1. How it fits together
 
 ```
-Shop network (behind the router)                               EcomVision server
+Shop PC                                                        EcomVision server
 ┌─────────────────────────────────────────────┐ outbound HTTPS ┌──────────────────┐
-│ Shop software's API  <-- local -->  Agent   │ -------------> │ /api/sync/v1/*   │
+│ Shop software -- 127.83.66.1:8766 ->  Agent │ -------------> │ /api/sync/v1/*   │
 └─────────────────────────────────────────────┘                └──────────────────┘
 ```
 
-The agent always starts the connection, so no router port is opened and the shop's data is never
-exposed. It reaches that data **only through the shop software's own API**, which the software's
-developer builds to [LOCAL-API.md](LOCAL-API.md). The agent never opens the shop's database, so
-the software keeps its own rules (stock taken off when it imports a web order, say) and can change
-its tables freely.
+The agent always starts the connection to EcomVision, so no router port is opened and the shop's
+data is never exposed. **The shop software calls the agent** on the same PC, to the API in
+[LOCAL-API.md](LOCAL-API.md): it posts its products, stock, customers and fulfilment, and gets
+the web orders and what was made on the website. It needs no key and no internet access: the agent
+does every sign-in, with its own token. The agent never opens the shop's database, so the software
+keeps its own rules (stock taken off when it saves a web order, say) and can change its tables
+freely.
 
 Every client has its own token and its own agent. The token alone decides whose data a request
 reaches; a client id in a request is ignored.
@@ -211,13 +213,12 @@ a SKU on every variant (a product's own SKU stays optional: products are matched
 
 In this order, every five minutes (section 6 has the detail):
 
-1. `GET changes/products` and `GET changes/customers`: send products and customers made or changed
-   on the website to the shop software, then `ack` with its local id as `external_id`.
-2. `GET changes/orders`, send each to the shop software, which saves it and reduces its own stock,
-   then `ack` with the local id as `external_id`.
-3. Send local changes to `POST products` and `POST customers`.
-4. Read current quantities and send `POST stock`.
-5. Send fulfilment changes to `POST orders/status`.
+1. Send what the shop software posted since the last cycle, in the order it posted it: `POST
+   products`, `POST customers`, `POST stock`, `POST orders/status`, and its confirmations of what
+   it saved, as `ack` with its local id as `external_id`.
+2. `GET changes/orders`, `GET changes/products` and `GET changes/customers`, for the shop software
+   to get. A record is acknowledged only once the shop software confirms it, so it stays in the
+   feed until then.
 
 Order matters for stock. `on_hand` is the local count, and EcomVision subtracts orders the agent
 has not acknowledged yet:
@@ -226,7 +227,7 @@ has not acknowledged yet:
 stock shown online = on_hand - quantities in unacknowledged, uncancelled orders
 ```
 
-So the local system **must reduce its own stock when it imports an order**. If it does not, every
+So the local system **must reduce its own stock when it saves an order**. If it does not, every
 web sale reappears as available on the next stock push.
 
 A row names the product by `external_id` (the local item id), by `sku`, or both. A product
@@ -259,8 +260,8 @@ five minutes.
 
 | What changed | What to do | Reinstall? |
 |---|---|---|
-| Agent logic | edit `agent/`, build, sign, deploy (below) | No |
-| The billing software's API moved or its key changed | change **Billing software connection** on the client's Shop software sync page; the agent reads it every cycle | No |
+| Agent sync logic | edit `agent/`, build, sign, deploy (below) | No |
+| The agent's local API, service or setup | the same, then run the new installer at each shop (below) | Yes |
 
 The installed service never replaces itself. It runs a separate copy, `worker.exe`, and updates
 only that. A new version is checked against its signature first. If it crashes three cycles
@@ -301,6 +302,11 @@ builds the four installers (`EcomVisionSyncAgent-Setup-x64.exe`, `-x86.exe`, `-x
 `-x86-win7.exe`, from `agent/installer/agent.iss`), which carry the signed builds; it stops at the
 first failure and lists the files to copy.
 
+`-Version` goes into every build (`-X main.releaseVersion`), and the agent reports it with its
+build, so the panel's **Agent version** reads "1.4.5 · 64-bit Windows 10 / 11" (the build's
+fingerprint, which updates go by, is in its tooltip). Agents from before 1.4.5 show "Older build"
+and their fingerprint.
+
 The Windows 7 / 8.1 agents are built with `-X main.buildChannel=-win7`, so they ask for updates as
 `amd64-win7` / `386-win7` and only ever get a Windows 7 build: the normal builds need Windows 10
 and would not start there. The normal installers refuse Windows older than 10 with Windows' own
@@ -308,25 +314,26 @@ message; the Windows 7 ones run from Windows 7 SP1. Go 1.20 gets no more securit
 does Windows 7: prefer a Windows 10 PC for the agent where the shop has one.
 
 What reaches shops already installed: a change to the sync itself (`engine.go`, `localapi.go`,
-`api.go`) arrives on each agent's next cycle by self-update. A change to the service, updater or
-setup (`platform_windows.go`, `update.go`, `main.go`) reaches a shop only when it runs the new
-installer; new installs get everything. The steps can also be run one by one: `agent/build.sh`,
+`api.go`) arrives on each agent's next cycle by self-update. A change to the service, its local
+API, the updater or setup (`platform_windows.go`, `localserver.go`, `update.go`, `main.go`)
+reaches a shop only when it runs the new installer; new installs get everything. The local API is
+kept small for that reason: it only saves what is posted and serves what the worker fetched. The steps can also be run one by one: `agent/build.sh`,
 `php artisan sync:agent-sign <key>`, `agent/build-installer.ps1 -Version <v>`.
 
 ### Installing at a shop
 
 In the admin panel, open **Clients →** the client **→ Shop software sync**:
 
-* **Billing software connection** holds the billing software's API address (standard:
-  `http://localhost:8765/ecom/v1`) and key, from its developer. Set it before installing: the
-  agent reads it at install and every cycle (`GET agent/config`), so the installer never asks for
-  it and a change needs no reinstall. The key is stored encrypted and never shown in the log.
 * **Create agent setup code** makes the code to paste into the installer, shown once.
 * **Download the agent** offers four installers: 64-bit or 32-bit for **Windows 10 or 11**
   (`EcomVisionSyncAgent-Setup-x64.exe`, `-x86.exe`) and for **Windows 7 or 8.1** (`-x64-win7.exe`,
   `-x86-win7.exe`). The one the browser's computer needs is marked Recommended; the 32-bit ones
   also run on 64-bit Windows.
-* **Revoke sync access** stops that client's agent at once; other clients are not affected.
+* **Disconnect shop PC** revokes all of that client's setup codes, so its agent stops at once;
+  other clients are not affected. Rarely needed: once an agent installed with a setup code
+  reports, the client's older setup codes are revoked by themselves (`SyncAccess::retireOlderSetupCodes()`),
+  so a replaced PC or an earlier code stops working. Codes made later, not yet installed, and
+  tokens from `sync:token` are kept.
 
 The client's own **Client Admin** can do the same from their panel, under **Settings → Shop
 software sync**, which also walks them through installing the agent step by step. Other staff
@@ -338,13 +345,30 @@ sync, last result, counts and errors, and its version. Each of these actions is 
 log. The same can be done on the server with `php artisan sync:agent <slug> --setup-code`,
 `php artisan sync:agent <slug>` and `php artisan sync:token <slug> --revoke`.
 
-Copy the installer to a PC on the shop's network (usually the one running the shop software)
-and run it. Its wizard asks only for the setup code. When Next is pressed it checks the code,
-reads the billing software connection from the store, and checks that the billing software answers
-there (the agent's `check-code`), saying what to fix if not. It installs the agent into Program Files, and the agent sets up its service in `C:\ProgramData\EcomVisionAgent`
-(`settings.json` there holds only `api_url` and `token`). It is
+Copy the installer to the PC that runs the shop software's sync (the local API answers only that
+PC) and run it. Its wizard asks only for the setup code. When Next is pressed it checks the code
+and that the store answers (the agent's `check-code`), saying what to fix if not. It also checks
+that the agent's address, `127.83.66.1:8766`, is free (or already the agent's, when reinstalling),
+naming the program that holds it if not. It installs the agent into Program Files, and the agent
+sets up its service in `C:\ProgramData\EcomVisionAgent` (`settings.json` there holds `api_url` and
+`token`). The address is also written to the registry (`LocalApiUrl` in
+`HKLM\SOFTWARE\EcomVision\SyncAgent`, 64-bit and 32-bit views) for shop software written against
+agents 1.4.3 to 1.4.5, which read it there; uninstall removes it. The worker reports the address,
+and the panel shows it as **Shop software calls**, flagged when an older agent reports another. It is
 removed from Windows' Apps & features, which stops and deletes the service too. The installer is
 not Authenticode-signed, so SmartScreen may warn: More info → Run anyway.
+
+**Checking each PC.** Whether the shop software reaches the agent can depend on the PC (a proxy,
+an antivirus web shield, ports Windows reserved for Hyper-V), so each PC checks itself:
+
+* At the end of setup, the installer calls `/health` at the agent's address through
+  `MSXML2.XMLHTTP`, the object MS Access VBA uses, with that PC's own proxy and security settings,
+  for up to 15 seconds. The last page says "Checked: the billing software can reach the agent", or
+  shows the error and what usually causes it.
+* The service notes when the shop software last called it (`shop-software-last-call.txt`, at most
+  once a minute; `/health` does not count, so setup's check doesn't either), and the worker
+  reports it. The panel shows **Billing software last called**: "3 minutes ago", or a warning when
+  it never called or not for over a day.
 
 Without the installer, the agent program alone sets itself up the same way in a console window:
 run it and paste the setup code.
@@ -357,41 +381,45 @@ folder to SYSTEM and Administrators, so it refuses one that already holds other 
 setup again with a new folder moves the agent: its sync state goes along and the old folder is
 removed. Uninstall finds the folder from the Windows service.
 
-To try the agent before the shop software has its API, run the demo shop software in
-`tools/demo-shop` (its README says how) and set the client's **Billing software connection** to
-`http://localhost:8765/ecom/v1` and `demo-key`.
+To try the agent before the shop software makes its calls, install it and run the demo shop
+software in `tools/demo-shop` (its README says how): `php tools/demo-shop/shop.php sync`.
 
 On a 32-bit Windows PC, run `ecomvision-agent-386.exe` instead. To remove the agent, run the
 program from a command prompt with `uninstall`.
 
 ### What the agent does each cycle
 
-`agent/localapi.go`, against the API in [LOCAL-API.md](LOCAL-API.md):
+The service answers at `http://127.83.66.1:8766/ecom/v1` (`agent/localserver.go`), the same on
+every shop PC, given to the shop software once and never changed. Windows answers the whole
+`127.x.x.x` range on the PC itself, and gives a call to the program bound to that exact address,
+so another program on port 8766 at `127.0.0.1` or on all addresses neither blocks the agent nor
+gets its calls. Only a program that reserves the port on every address (`SO_EXCLUSIVEADDRUSE`) can
+block it: then the service tries again every minute and meanwhile writes `local-api-problem.txt`
+naming that program; the worker reports it, so the panel shows **Problem** with the program's
+name. The service also answers on `127.0.0.1:8766` and `[::1]:8766` when they are free, for
+software that calls those (agents before 1.4.6), and only logs it when they are not. It refuses calls with an
+`Origin` header or a `Host` other than this PC (so no web page can use it), takes only JSON
+`{"items": [...]}` up to 1000 items and 10 MB, saves each POST whole as a file in `inbox\`, and
+answers GETs from `outbox\`. It does nothing else, because the service is only updated by a
+reinstall. The worker (`agent/localapi.go`) does the rest, every cycle:
 
-1. `GET /health`. If it fails, or `ok` is not `true`, the cycle stops and reports "The shop software
-   did not answer". Nothing is read, sent or acknowledged, so nothing is lost.
-2. **Website products and customers out**, from `changes/products` and `changes/customers`: each
-   goes to `POST /products` or `POST /customers` and is acknowledged with the `local_id` it answers
-   (a missing `local_id` is an error, and the record is sent again next cycle). They go before
-   orders, so an order's customer and lines already carry the shop software's ids.
-3. **Web orders out**, from `changes/orders`. A new order goes to `POST /orders` and is acknowledged
-   with the `local_id` it answers. A linked order (it has an `external_id`) goes to
-   `POST /orders/{number}/update`. If that answers 404, the order is sent whole again, unless it is
-   cancelled. A cancelled order that never reached the shop software is not sent at all.
-4. **Lists in**: `GET /products`, `/customers` and `/stock`, page by page (`per_page=500`), then
-   `GET /order-status` (optional: a 404 means the shop software does not have it). Products and
-   customers are sent only when they differ from what EcomVision last accepted. An item's
-   `on_hand` (each variant's, for an item with variants) is sent as a stock push right after its
-   product is accepted, so a new item starts with its opening stock. `/stock` is sent as read, with
-   its `reason` and `note`, and is applied last.
-
-Each list keeps a bookmark in `state.json`: the newest `updated_at` received, by the shop PC's
-clock. The next read asks for `changed_since` = bookmark minus 5 minutes, so a record saved during
-the last read is not missed; repeats are harmless. The agent's own clock only decides when a list
-is read whole again: the first time, then once a day.
+1. **Inbox out**, oldest call first. Products and customers go to `POST products` / `POST
+   customers` only when they differ from what EcomVision last accepted. An item's `on_hand` (each
+   variant's, for an item with variants) is sent as a stock push once its product is accepted, so a
+   new item starts with its opening stock. Stock goes as posted, with its `reason` and `note`;
+   fulfilment to `POST orders/status`. Confirmations (`…/received`) are acknowledged with the shop's
+   `local_id` as `external_id`; one for a record no longer waiting (confirmed twice) is skipped. A
+   call is deleted once sent. If EcomVision can't be reached, it and every later call stay for the
+   next cycle, so nothing is lost and the order is kept.
+2. **Outbox in**: `changes/orders`, `changes/products` and `changes/customers` are fetched whole,
+   without acknowledging, and written to `outbox\orders.json`, `online_products.json` and
+   `online_customers.json`, with what is waiting remembered in `state.json` for the confirmations.
+   A web order cancelled before the shop software ever confirmed it is acknowledged here and never
+   offered.
+3. `outbox\status.json` gets the cycle's outcome, for `GET /status`.
 
 Field names: `mrp` becomes `compare_at_price`. `is_active` and `unit` are not sent, because whether
-a product shows online is EcomVision's. A customer's `gstin` and `city` stay local.
+a product shows online is EcomVision's.
 
 ---
 
@@ -409,4 +437,5 @@ Antivirus may flag an unsigned program that updates itself. To reduce this:
 * Never compress the program with a packer such as UPX.
 * If a shop's IT needs an exclusion, it is one folder (the install folder,
   `C:\ProgramData\EcomVisionAgent` unless chosen otherwise), one service, `EcomVisionSyncAgent`,
-  and outbound HTTPS to your domain only.
+  outbound HTTPS to your domain only, and port 8766 on 127.83.66.1, 127.0.0.1 and ::1 (this PC only, so no firewall
+  rule is needed).

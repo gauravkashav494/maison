@@ -1,172 +1,98 @@
 package main
 
-// The agent's only connector: it talks to the shop software's own JSON API on the local network,
-// as docs/LOCAL-API.md describes it. The software's developer builds that API; the agent never opens
-// the shop's database itself.
+// The sync between the shop software and EcomVision, done by the worker every cycle. The shop
+// software never needs a key or an address of its own: it calls the agent on its own PC
+// (localserver.go, docs/LOCAL-API.md), and the agent signs in to EcomVision with its token.
 //
-//   your software  <-- this API (local network) -->  agent  <-- internet -->  EcomVision
+//   shop software  -- GET / POST (this PC) -->  agent  -- internet (its token) -->  EcomVision
 //
-// Each cycle: GET /health, then web orders out (POST /orders, POST /orders/{number}/update),
-// then the lists in (GET /products, /customers, /stock, /order-status), each read from a
-// bookmark: the newest updated_at received, by the shop PC's own clock, less an overlap.
+// Each cycle:
+//  1. what the shop software sent since the last cycle (the inbox, oldest first) goes to
+//     EcomVision: products, stock, customers, fulfilment, and its confirmations of what it saved,
+//     which link each record to its own id;
+//  2. what is waiting for it (web orders, products made on the website, online sign-ups) is
+//     fetched into the outbox, for it to get.
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
-	"strconv"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
 
-const (
-	localPageSize = 500
-	localMaxPages = 1000
-	// Asked for again on every read, so a record saved while the shop software was building
-	// the last answer is not missed. Repeats are harmless: EcomVision matches by key.
-	localOverlap = 5 * time.Minute
-	// How often a list is read whole (no changed_since), to correct anything missed.
-	localFullEvery = 24 * time.Hour
-)
-
-// LocalAPI talks to the shop software's API (docs/LOCAL-API.md).
-type LocalAPI struct {
-	BaseURL string
-	Key     string
-	client  *http.Client
+func (e *Engine) now() time.Time {
+	if e.Now != nil {
+		return e.Now()
+	}
+	return time.Now()
 }
 
-// NewLocalAPI is for an address on this PC or the shop's network: no proxy.
-func NewLocalAPI(baseURL, key string) *LocalAPI {
-	return &LocalAPI{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		Key:     key,
-		client:  &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: nil}},
-	}
-}
-
-// localError is an answer from the shop software that is not a success.
-type localError struct {
-	Method, Path string
-	Status       int
-	Detail       string
-}
-
-func (e *localError) Error() string {
-	return fmt.Sprintf("shop software %s %s: HTTP %d: %s", e.Method, e.Path, e.Status, e.Detail)
-}
-
-func isLocalStatus(err error, status int) bool {
-	var answer *localError
-	return errors.As(err, &answer) && answer.Status == status
-}
-
-// Do sends one request and decodes the JSON answer into out (when given).
-func (l *LocalAPI) Do(method, path string, query url.Values, body, out any) error {
-	var reader io.Reader
-	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		reader = bytes.NewReader(encoded)
-	}
-
-	address := l.BaseURL + "/" + path
-	if len(query) > 0 {
-		address += "?" + query.Encode()
-	}
-	request, err := http.NewRequest(method, address, reader)
-	if err != nil {
-		return err
-	}
-	request.Header.Set("X-Api-Key", l.Key)
-	request.Header.Set("Accept", "application/json")
-	if body != nil {
-		request.Header.Set("Content-Type", "application/json")
-	}
-
-	response, err := l.client.Do(request)
-	if err != nil {
-		return fmt.Errorf("shop software %s %s: %w", method, path, err)
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode >= 300 {
-		detail, _ := io.ReadAll(io.LimitReader(response.Body, 300))
-		var answer struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(detail, &answer) == nil && answer.Error != "" {
-			detail = []byte(answer.Error)
-		}
-		return &localError{Method: method, Path: path, Status: response.StatusCode, Detail: strings.TrimSpace(string(detail))}
-	}
-	if out == nil {
-		_, err = io.Copy(io.Discard, response.Body)
-		return err
-	}
-	return json.NewDecoder(response.Body).Decode(out)
-}
-
-// localConfig asks EcomVision where the shop's billing software is: its API address and key, as
-// set in the store's panel (Shop software sync → Billing software connection). Read at install
-// and every cycle, so the installer asks for nothing but the setup code and a new address or key
-// reaches the shop PC on its own.
-func localConfig(api *API) (*LocalAPI, error) {
-	var config struct {
-		URL string `json:"local_api_url"`
-		Key string `json:"local_api_key"`
-	}
-	if err := api.Call("GET", "agent/config", nil, &config); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(config.URL) == "" || strings.TrimSpace(config.Key) == "" {
-		return nil, errors.New("the billing software's API key is not set yet: in your store's panel, open Shop software sync > Billing software connection and enter the address and key from the software's developer")
-	}
-	return NewLocalAPI(config.URL, config.Key), nil
-}
-
-// ---- The cycle ------------------------------------------------------------------------------
+func (e *Engine) agentDir() string { return filepath.Dir(e.StatePath) }
 
 func (e *Engine) localCycle(message *string) error {
-	var health struct {
-		OK bool `json:"ok"`
-	}
-	if err := e.Local.Do("GET", "health", nil, nil, &health); err != nil || !health.OK {
-		// Closed or busy: nothing is lost, the next cycle picks up from the same bookmarks.
-		*message = "The shop software did not answer; will try again next cycle."
-		if err == nil {
-			err = errors.New("shop software GET health: ok is not true")
+	// The service could not open its port (another program has it): the store's panel shows why.
+	if data, err := os.ReadFile(filepath.Join(e.agentDir(), localProblemFile)); err == nil {
+		if problem := strings.TrimSpace(string(data)); problem != "" {
+			e.fail("%s", problem)
 		}
-		return err
 	}
-
-	// Products and customers made on the website first, so the orders after them can name their
-	// local ids; then orders, so the stock read below already has them taken off.
-	e.step("products_out", func() error { return e.feed("products", e.localProductOut) })
-	e.step("customers_out", func() error { return e.feed("customers", e.localCustomerOut) })
-	e.step("orders", func() error { return e.feed("orders", e.localOrder) })
-	for _, name := range []string{"products", "customers", "stock"} {
-		e.step(name, func() error { return e.localList(name, name, e.listHandler(name)) })
-	}
-	// Recommended in the spec, not required: a shop software without it answers 404.
-	e.step("order_status", func() error {
-		err := e.localList("order_status", "order-status", e.listHandler("order_status"))
-		if isLocalStatus(err, http.StatusNotFound) {
-			return nil
-		}
-		return err
-	})
-
+	e.step("sent", e.sendInbox)
+	e.step("waiting", e.refreshOutbox)
+	e.writeStatus(*message)
 	return e.saveState()
 }
 
-// listHandler sends a page of one of the shop software's lists to EcomVision.
+// ---- 1. What the shop software sent ---------------------------------------------------------
+
+// sendInbox sends each call the shop software made, in the order it made them. A call is removed
+// once sent; when EcomVision can't be reached it stays, with every call after it, for the next
+// cycle, so nothing is lost and the order is kept.
+func (e *Engine) sendInbox() error {
+	files, _ := filepath.Glob(filepath.Join(e.agentDir(), inboxFolder, "*.json"))
+	sort.Strings(files)
+
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		var call struct {
+			List  string           `json:"list"`
+			Items []map[string]any `json:"items"`
+		}
+		if json.Unmarshal(data, &call) != nil {
+			e.fail("%s: not a call the agent can read; removed", filepath.Base(file))
+			_ = os.Remove(file)
+			continue
+		}
+
+		e.counts["sent."+call.List] += len(call.Items)
+		switch call.List {
+		case "products", "customers", "stock", "order_status":
+			err = e.listHandler(call.List)(call.Items)
+		case "orders_received":
+			err = e.confirm("orders", "number", call.Items)
+		case "online_products_received":
+			err = e.confirm("products", "online_id", call.Items)
+		case "online_customers_received":
+			err = e.confirm("customers", "online_id", call.Items)
+		default:
+			e.fail("%s: unknown list %q; removed", filepath.Base(file), call.List)
+		}
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(file); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// listHandler sends what the shop software posted for one of its lists to EcomVision.
 func (e *Engine) listHandler(name string) func([]map[string]any) error {
 	switch name {
 	case "products":
@@ -175,7 +101,7 @@ func (e *Engine) listHandler(name string) func([]map[string]any) error {
 				return err
 			}
 			// An item's own on_hand (its opening stock, or its stock now) goes in as a stock push,
-			// only once EcomVision has the product, so a new item doesn't sit at 0 until /stock.
+			// only once EcomVision has the product, so a new item doesn't sit at 0.
 			return e.sendBatches("stock", "stock", "sku", e.productStock(items), map[string]string{})
 		}
 	case "customers":
@@ -195,81 +121,133 @@ func (e *Engine) listHandler(name string) func([]map[string]any) error {
 	}
 }
 
-func (e *Engine) now() time.Time {
-	if e.Now != nil {
-		return e.Now()
+// confirm links what the shop software saved to its own ids: each item names a record it got
+// from the outbox (by keyField) and its local_id for it. A record stays in the outbox until the
+// next cycle, so the shop software may confirm it more than once: a record that is no longer
+// waiting is skipped, not an error.
+func (e *Engine) confirm(feed, keyField string, items []map[string]any) error {
+	waiting := e.state.Waiting[feed]
+	acks := []map[string]any{}
+	for _, item := range items {
+		key := text(item[keyField])
+		record, known := waiting[key]
+		if key == "" {
+			e.fail("%s: a confirmation without %s", feed, keyField)
+			continue
+		}
+		if !known {
+			e.counts["confirmed_again."+feed]++
+			continue
+		}
+		ack := map[string]any{"id": record.ID, "version": record.Version}
+		if filled(item["local_id"]) {
+			ack["external_id"] = strings.TrimSpace(text(item["local_id"]))
+		}
+		acks = append(acks, ack)
+		delete(waiting, key)
 	}
-	return time.Now()
+	e.counts["confirmed."+feed] += len(acks)
+	return e.ackFeed(feed, acks)
 }
 
-// localList reads a list page by page from its bookmark, hands each page on, and moves the
-// bookmark to the newest updated_at once every page has been handled.
-func (e *Engine) localList(name, path string, handle func([]map[string]any) error) error {
-	full := true
-	if last, err := time.Parse(time.RFC3339, e.state.Full[name]); err == nil {
-		full = e.now().Sub(last) >= localFullEvery
+// ---- 2. What is waiting for the shop software -----------------------------------------------
+
+// refreshOutbox fetches what EcomVision has for the shop and writes it to the outbox, where the
+// shop software gets it: web orders (new, or changed after it got them), products made on the
+// website and online sign-ups. Each stays there until the shop software confirms it.
+func (e *Engine) refreshOutbox() error {
+	orders, err := e.fetchFeed("orders")
+	if err != nil {
+		return err
+	}
+	products, err := e.fetchFeed("products")
+	if err != nil {
+		return err
+	}
+	customers, err := e.fetchFeed("customers")
+	if err != nil {
+		return err
 	}
 
-	newest, _ := parseLocalTime(e.state.Since[name])
-	query := url.Values{"per_page": {strconv.Itoa(localPageSize)}}
-	if !full && !newest.IsZero() {
-		query.Set("changed_since", newest.Add(-localOverlap).Format(time.RFC3339))
+	e.state.Waiting = map[string]map[string]feedRecord{"orders": {}, "products": {}, "customers": {}}
+	record := func(row map[string]any) feedRecord {
+		id, _ := number(row["id"])
+		version, _ := number(row["version"])
+		return feedRecord{ID: int64(id), Version: int64(version)}
 	}
 
-	for page := 1; page <= localMaxPages; page++ {
-		query.Set("page", strconv.Itoa(page))
-		var answer struct {
-			Items   []map[string]any `json:"items"`
-			HasMore bool             `json:"has_more"`
+	// A web order cancelled before the shop software ever had it needs nothing from it: it is
+	// confirmed here and never offered.
+	outOrders := []map[string]any{}
+	skipped := []map[string]any{}
+	for _, row := range orders {
+		number := text(row["number"])
+		if number == "" {
+			continue
 		}
-		if err := e.Local.Do("GET", path, query, nil, &answer); err != nil {
+		if text(row["status"]) == "cancelled" && !filled(row["external_id"]) {
+			r := record(row)
+			skipped = append(skipped, map[string]any{"id": r.ID, "version": r.Version})
+			continue
+		}
+		e.state.Waiting["orders"][number] = record(row)
+		outOrders = append(outOrders, localOrderOut(row))
+	}
+	if err := e.ackFeed("orders", skipped); err != nil {
+		return err
+	}
+
+	outProducts := []map[string]any{}
+	for _, row := range products {
+		r := record(row)
+		e.state.Waiting["products"][fmt.Sprint(r.ID)] = r
+		outProducts = append(outProducts, withOnlineID(localProductBody(row), r.ID))
+	}
+	outCustomers := []map[string]any{}
+	for _, row := range customers {
+		r := record(row)
+		e.state.Waiting["customers"][fmt.Sprint(r.ID)] = r
+		outCustomers = append(outCustomers, withOnlineID(localCustomerBody(row), r.ID))
+	}
+
+	e.counts["waiting.orders"] = len(outOrders)
+	e.counts["waiting.online_products"] = len(outProducts)
+	e.counts["waiting.online_customers"] = len(outCustomers)
+	for name, items := range map[string][]map[string]any{"orders": outOrders, "online_products": outProducts, "online_customers": outCustomers} {
+		if err := writeOutbox(e.agentDir(), name, map[string]any{"items": items}); err != nil {
 			return err
 		}
-		e.counts[name+".read"] += len(answer.Items)
-		if len(answer.Items) > 0 {
-			if err := handle(answer.Items); err != nil {
-				return err
-			}
-		}
-		for _, item := range answer.Items {
-			if at, ok := parseLocalTime(text(item["updated_at"])); ok && at.After(newest) {
-				newest = at
-			}
-		}
-		if !answer.HasMore || len(answer.Items) == 0 {
-			break
-		}
-	}
-
-	if !newest.IsZero() {
-		e.state.Since[name] = newest.Format(time.RFC3339)
-	}
-	if full {
-		e.state.Full[name] = e.now().UTC().Format(time.RFC3339)
 	}
 	return nil
 }
 
-// parseLocalTime reads an updated_at: ISO 8601 with its zone, as the spec asks; a time with no
-// zone is read in the agent's own (the same PC, or one in the same shop).
-func parseLocalTime(value string) (time.Time, bool) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return time.Time{}, false
+func withOnlineID(body map[string]any, id int64) map[string]any {
+	body["online_id"] = id
+	return body
+}
+
+// localOrderOut is a web order as GET /orders gives it: the whole order, plus what may change
+// after the shop software has it. local_id is its own id once it has confirmed it (null before),
+// so it knows whether to add the order or update its own.
+func localOrderOut(order map[string]any) map[string]any {
+	body := localOrderBody(order)
+	body["local_id"] = order["external_id"]
+	body["cancellation_reason"] = order["cancellation_reason"]
+	body["invoice_number"] = order["invoice_number"]
+	return body
+}
+
+// writeStatus leaves the cycle's outcome where the shop software can get it (GET /status).
+func (e *Engine) writeStatus(message string) {
+	errs := e.errors
+	if errs == nil {
+		errs = []string{}
 	}
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
-		var parsed time.Time
-		var err error
-		if strings.Contains(layout, "Z07") {
-			parsed, err = time.Parse(layout, value)
-		} else {
-			parsed, err = time.ParseInLocation(layout, value, time.Local)
-		}
-		if err == nil {
-			return parsed, true
-		}
+	if err := writeOutbox(e.agentDir(), statusFileName, map[string]any{
+		"last_sync": e.now().Format(time.RFC3339), "ok": len(e.errors) == 0, "message": message, "errors": errs,
+	}); err != nil {
+		e.fail("status: %v", err)
 	}
-	return time.Time{}, false
 }
 
 // sendChanged sends only items that differ from what EcomVision last accepted for that key.
@@ -486,86 +464,4 @@ func localCustomerBody(customer map[string]any) map[string]any {
 		"external_id": customer["external_id"], "name": customer["name"], "email": customer["email"],
 		"phone": customer["phone"], "is_active": customer["is_active"],
 	}
-}
-
-// localProductOut and localCustomerOut hand one record made or changed on the website to the shop
-// software, which adds it or brings its own up to date, and return its local id for the ack.
-func (e *Engine) localProductOut(product map[string]any) (any, error) {
-	return e.localRecordOut("products", localProductBody(product))
-}
-
-func (e *Engine) localCustomerOut(customer map[string]any) (any, error) {
-	return e.localRecordOut("customers", localCustomerBody(customer))
-}
-
-// localRecordOut posts one record and returns the id the shop software keeps it under. Sending
-// again is safe: the spec has the shop software find it by external_id (then SKU, or phone and
-// email) and answer "updated" instead of adding it twice.
-func (e *Engine) localRecordOut(path string, body map[string]any) (any, error) {
-	var answer struct {
-		Result  string `json:"result"`
-		LocalID any    `json:"local_id"`
-	}
-	if err := e.Local.Do("POST", path, nil, body, &answer); err != nil {
-		return nil, err
-	}
-	if !filled(answer.LocalID) {
-		return nil, fmt.Errorf("shop software POST /%s gave no local_id", path)
-	}
-	e.counts[path+"_out."+answer.Result]++
-	return text(answer.LocalID), nil
-}
-
-// localOrderUpdate is what POST /orders/{number}/update takes (section 6).
-func localOrderUpdate(order map[string]any) map[string]any {
-	return map[string]any{
-		"status": order["status"], "cancellation_reason": order["cancellation_reason"],
-		"invoice_number": order["invoice_number"], "shipping_address": shippingAddress(order),
-		"payment_status": order["payment_status"],
-	}
-}
-
-// localOrder hands one web order to the shop software and returns its local id, which the ack
-// stores as the order's external_id. An order the shop software has gets the update; one it has
-// not (never sent, or lost there: 404) is sent whole, except a cancelled one, which it never
-// needs. Sending again is safe: the spec has POST /orders answer "exists" for a known number.
-func (e *Engine) localOrder(order map[string]any) (any, error) {
-	number := text(order["number"])
-	if number == "" {
-		return nil, errors.New("the order has no number")
-	}
-	linked := order["external_id"]
-	update := "orders/" + url.PathEscape(number) + "/update"
-
-	if filled(linked) {
-		err := e.Local.Do("POST", update, nil, localOrderUpdate(order), nil)
-		if err == nil {
-			return linked, nil
-		}
-		if !isLocalStatus(err, http.StatusNotFound) {
-			return nil, err
-		}
-	}
-	if text(order["status"]) == "cancelled" {
-		return linked, nil
-	}
-
-	var created struct {
-		Result  string `json:"result"`
-		LocalID any    `json:"local_id"`
-	}
-	if err := e.Local.Do("POST", "orders", nil, localOrderBody(order), &created); err != nil {
-		return nil, err
-	}
-	// Already there (an earlier send whose answer was lost): bring it up to date as well.
-	if created.Result == "exists" {
-		if err := e.Local.Do("POST", update, nil, localOrderUpdate(order), nil); err != nil && !isLocalStatus(err, http.StatusNotFound) {
-			return nil, err
-		}
-	}
-	e.counts["orders."+created.Result]++
-	if filled(created.LocalID) {
-		return text(created.LocalID), nil
-	}
-	return number, nil // no id of its own: the number finds the order there
 }

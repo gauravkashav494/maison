@@ -30,6 +30,7 @@ class AuthenticateSyncAgent
         $this->context->resolveForPublic($client, 'sync_token');
         $this->databases->use($client);
         $token->forceFill(['last_used_at' => now()])->saveQuietly();
+        $request->attributes->set('sync_token', $token);
 
         return $next($request);
     }
